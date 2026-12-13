@@ -1,0 +1,51 @@
+CONFIG_IDF_TARGET="esp32p4"
+
+# M5Stack Tab5: ESP32-P4 (rev < 3.0), 16 MB flash, 32 MB PSRAM @ 200 MHz
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
+CONFIG_IDF_EXPERIMENTAL_FEATURES=y
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_SPEED_200M=y
+
+CONFIG_FREERTOS_HZ=1000
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# Display: three DPI frame buffers (triple buffering) so rendering never waits for VSYNC
+CONFIG_BSP_LCD_DPI_BUFFER_NUMS=3
+
+# USB host (USB-A port = ESP32-P4 High-Speed OTG)
+CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=4096
+CONFIG_USB_HOST_HW_BUFFER_BIAS_IN=y
+CONFIG_USB_HOST_HUBS_SUPPORTED=y
+CONFIG_UVC_INTERVAL_ARRAY_SIZE=8
+
+# Panel refresh 60 Hz (patched BSP): a 30 fps source is shown at exactly 2 refreshes per frame
+CONFIG_BSP_LCD_REFRESH_HZ=60
+
+# Wi-Fi to the Canon R5 II (CCAPI). The ESP32-P4 has no radio: the controller runs on the
+# Tab5's ESP32-C6 (ESP-Hosted over SDIO), the P4 drives the lwIP + esp_wifi stack.
+CONFIG_ESP_WIFI_REMOTE_LIBRARY_HOSTED=y
+CONFIG_SLAVE_IDF_TARGET_ESP32C6=y
+CONFIG_ESP_HOSTED_CP_TARGET_ESP32C6=y
+CONFIG_ESP32P4_TAB5_C6_BOARD=y
+CONFIG_ESP_HOSTED_SDIO_HOST_INTERFACE=y
+# The C6 reset line (GPIO 15) is active-high on this board.
+CONFIG_ESP_HOSTED_SDIO_RESET_ACTIVE_HIGH=y
+# Keep ESP-Hosted buffers in SPIRAM so internal RAM is free for the video band buffers.
+CONFIG_ESP_HOSTED_MEMPOOL_PREFER_SPIRAM=y
+CONFIG_ESP_HOSTED_DFLT_TASK_FROM_SPIRAM=y
+CONFIG_ESP_HOSTED_SDIO_TX_Q_SIZE=8
+# The receive queue at its default: the camera's live view frames (70-150 KB each) come in fast bursts.
+CONFIG_ESP_HOSTED_SDIO_RX_Q_SIZE=20
+CONFIG_ESP_HOSTED_TRANSPORT_RESTART_ON_FAILURE=n
+# TCP receive window for the live view frames: 32 KB instead of the default 5.7 KB (4 segments), so that a frame
+# isn't fetched in some 20 round trips. The mailboxes hold a window's worth of segments.
+CONFIG_LWIP_TCP_WND_DEFAULT=32768
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=32
+CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64
+# HTTPS to the camera: TLS buffers (tens of KB per connection) in PSRAM, not in internal RAM.
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+# The camera's API login (user authentication) is HTTP Digest.
+CONFIG_ESP_HTTP_CLIENT_ENABLE_DIGEST_AUTH=y

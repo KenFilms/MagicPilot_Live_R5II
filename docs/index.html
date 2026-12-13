@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MagicPilot LIVE – Wireless (or Wired) Monitor &amp; Bluetooth Remote for Blackmagic Pocket Cinema Cameras (M5Stack Tab5)</title>
+  <meta name="description" content="Free firmware that turns an M5Stack Tab5 into a wireless or wired monitor and touch remote for Blackmagic Pocket Cinema Cameras, tested with the BMPCC6K: the camera's live HDMI picture under a camera-style overlay, with presets, slate, focus and recording over Bluetooth LE, and settings the camera hides in its menus on the main screen.">
+  <meta name="keywords" content="Blackmagic monitor, BMPCC6K monitor, BMPCC6K remote, BMPCC4K remote, wireless camera monitor, Blackmagic Pocket Cinema Camera 6K Bluetooth remote, Blackmagic Camera Control, M5Stack Tab5, ESP32-P4, HDMI to USB capture, UVC, wireless HDMI monitor, field monitor, open source camera remote">
+  <meta name="author" content="KenFilms">
+  <meta name="robots" content="index, follow">
+  <meta name="theme-color" content="#0a0a1a">
+  <link rel="canonical" href="https://kenfilms.github.io/MagicPilot_Live/">
+
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="MagicPilot LIVE">
+  <meta property="og:title" content="MagicPilot LIVE – Wireless (or Wired) Monitor &amp; Bluetooth Remote for Blackmagic Pocket Cinema Cameras">
+  <meta property="og:description" content="A Blackmagic camera touchscreen monitor and remote that puts settings hidden in the camera's menus on the main screen, one tap away. The whole thing for only $80 wired or $120 wireless. Built on the M5Stack Tab5.">
+  <meta property="og:url" content="https://kenfilms.github.io/MagicPilot_Live/">
+  <meta property="og:image" content="https://kenfilms.github.io/MagicPilot_Live/images/social-preview.jpg">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="MagicPilot LIVE on an M5Stack Tab5 showing a Blackmagic camera's live picture under the camera overlay">
+
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="MagicPilot LIVE – Wireless (or Wired) Monitor &amp; Bluetooth Remote for Blackmagic Pocket Cinema Cameras">
+  <meta name="twitter:description" content="Wireless (or wired) HDMI monitor and Bluetooth remote for Blackmagic Pocket Cinema Cameras on the M5Stack Tab5, with settings from the camera's menus on the main screen. About $80 wired or $120 wireless. Tested with the BMPCC6K.">
+  <meta name="twitter:image" content="https://kenfilms.github.io/MagicPilot_Live/images/social-preview.jpg">
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "@id": "https://kenfilms.github.io/MagicPilot_Live/#software",
+        "name": "MagicPilot LIVE",
+        "alternateName": ["MagicPilot", "MagicPilot_LIVE"],
+        "description": "Firmware that turns an M5Stack Tab5 (ESP32-P4) into a wireless or wired HDMI monitor and touch remote for Blackmagic Pocket Cinema Cameras, tested with the BMPCC6K: the camera's HDMI picture from a USB capture adapter under a camera-style overlay, with camera control over Bluetooth LE and settings from the camera's menus on the main screen.",
+        "url": "https://kenfilms.github.io/MagicPilot_Live/",
+        "downloadUrl": "https://github.com/KenFilms/MagicPilot_Live",
+        "applicationCategory": "MultimediaApplication",
+        "applicationSubCategory": "Camera monitor and remote control",
+        "operatingSystem": "ESP32-P4 (M5Stack Tab5)",
+        "softwareVersion": "1.0.0",
+        "installUrl": "https://kenfilms.github.io/MagicPilot_Live/#install",
+        "image": "https://kenfilms.github.io/MagicPilot_Live/images/rig-overview.jpg",
+        "screenshot": ["https://kenfilms.github.io/MagicPilot_Live/images/pro-view-hdmi.svg", "https://kenfilms.github.io/MagicPilot_Live/images/collage.jpg"],
+        "license": "https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html",
+        "isAccessibleForFree": true,
+        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+        "author": { "@type": "Organization", "name": "KenFilms", "url": "https://github.com/KenFilms" },
+        "featureList": [
+          "The camera's live HDMI picture at 30 fps from a USB capture adapter",
+          "Camera-style overlay: FPS, shutter, iris, timecode, ISO, white balance, tint, LUT, recording and card slots",
+          "Tap a value to change it on the camera over Bluetooth LE",
+          "Settings from the camera's menus on the main screen: codec and quality, slate, clean feed, zebra, focus assist, false colour, guides",
+          "LITE and PRO views, and a remote-only mode without HDMI input",
+          "12 named camera presets, saved to microSD as JSON",
+          "The camera's slate, focus slider and one-shot autofocus, record start and stop"
+        ]
+      },
+      {
+        "@type": "SoftwareSourceCode",
+        "name": "MagicPilot LIVE source code",
+        "codeRepository": "https://github.com/KenFilms/MagicPilot_Live",
+        "programmingLanguage": ["C", "C++"],
+        "runtimePlatform": "ESP-IDF",
+        "license": "https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html",
+        "targetProduct": { "@id": "https://kenfilms.github.io/MagicPilot_Live/#software" }
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "How do I see a Blackmagic Pocket Cinema Camera 6K's picture on the M5Stack Tab5?",
+            "acceptedAnswer": { "@type": "Answer", "text": "Plug an HDMI to USB capture adapter (UVC with MJPEG, such as MS2109 or MS2130 sticks) into the Tab5's USB-A port and connect it to the camera's HDMI output, by cable or through a wireless HDMI transmitter and receiver. MagicPilot LIVE shows the picture at about 30 fps under the camera overlay." }
+          },
+          {
+            "@type": "Question",
+            "name": "Does it work without the HDMI picture?",
+            "acceptedAnswer": { "@type": "Answer", "text": "Yes. With live view off, or without the capture adapter, the Tab5 is a Bluetooth remote with bigger controls." }
+          },
+          {
+            "@type": "Question",
+            "name": "Do I need a phone or the Blackmagic Camera app?",
+            "acceptedAnswer": { "@type": "Answer", "text": "No. The Tab5 talks to the camera directly over Bluetooth LE through its ESP32-C6. It asks for the camera's PIN once, then reconnects automatically." }
+          },
+          {
+            "@type": "Question",
+            "name": "Which Blackmagic cameras are supported?",
+            "acceptedAnswer": { "@type": "Answer", "text": "The Blackmagic Pocket Cinema Camera 6K is tested. The 6K G2 and 6K Pro share its sensor and modes and are very likely to work as is. On the Pocket 4K and other Blackmagic Bluetooth cameras, status and controls should work, but the resolutions, frame-rate limits and media slots are the 6K's. The live picture works with any camera that has an HDMI output." }
+          },
+          {
+            "@type": "Question",
+            "name": "What can't be changed over Bluetooth?",
+            "acceptedAnswer": { "@type": "Answer", "text": "The BMPCC6K refuses switching between BRAW and ProRes, ProRes resolutions, Film dynamic range and the LUT over Bluetooth; the Tab5 tells you to set those on the camera. It doesn't send card names, capacity, audio levels, custom white balance, zebra, focus assist, false colour or playback, so the Tab5 can't show them." }
+          },
+          {
+            "@type": "Question",
+            "name": "Is MagicPilot LIVE free?",
+            "acceptedAnswer": { "@type": "Answer", "text": "Yes. MagicPilot LIVE is open-source firmware licensed under the LGPL-2.1." }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+
+  <style>
+    :root { --bg: #0a0a1a; --panel: #12122a; --text: #e8e8f0; --muted: #a0a0b8; --accent: #4d6bff; --live: #ffa600; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 17px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+    a { color: #8fa2ff; }
+    header, main, footer { max-width: 960px; margin: 0 auto; padding: 0 20px; }
+    header { padding-top: 48px; text-align: center; }
+    h1 { font-size: clamp(1.8rem, 4vw, 2.6rem); line-height: 1.2; margin: 0 0 12px; }
+    h1 .live { color: var(--live); }
+    h2 { margin-top: 56px; border-bottom: 1px solid #2a2a50; padding-bottom: 6px; }
+    .tagline { font-size: 1.3rem; font-weight: 600; line-height: 1.45; max-width: 760px; margin: 0 auto 14px; }
+    .lead { font-size: 1.15rem; color: var(--muted); max-width: 720px; margin: 0 auto 24px; }
+    .btn { display: inline-block; margin: 6px; padding: 12px 22px; border-radius: 8px; background: var(--accent); color: #fff; text-decoration: none; font-weight: 600; }
+    .btn.secondary { background: transparent; border: 1px solid var(--accent); color: var(--text); }
+    button.btn { border: 0; font: inherit; font-weight: 600; cursor: pointer; margin: 6px 0; }
+    .notice { background: var(--panel); border: 1px solid #2a2a50; border-radius: 8px; padding: 12px 16px; color: var(--muted); }
+    esp-web-install-button:not(:defined) .notice { display: none; }
+    img { max-width: 100%; height: auto; border-radius: 12px; display: block; }
+    figure { margin: 32px 0; }
+    figure a { display: block; }
+    figcaption { color: var(--muted); font-size: .9rem; text-align: center; margin-top: 8px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+    .card { background: var(--panel); border: 1px solid #2a2a50; border-radius: 12px; padding: 18px; }
+    .card h3 { margin: 0 0 6px; font-size: 1.05rem; }
+    .card p { margin: 0; color: var(--muted); }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #2a2a50; vertical-align: top; }
+    pre { background: var(--panel); border: 1px solid #2a2a50; border-radius: 8px; padding: 12px 16px; overflow-x: auto; }
+    code { font: .9em ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    details { background: var(--panel); border: 1px solid #2a2a50; border-radius: 8px; padding: 12px 16px; margin: 10px 0; }
+    summary { cursor: pointer; font-weight: 600; }
+    footer { margin-top: 64px; padding-bottom: 40px; color: var(--muted); font-size: .85rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>MagicPilot <span class="live">LIVE</span>: Wireless (or Wired) Monitor &amp; Bluetooth Remote for Blackmagic Pocket Cinema Cameras</h1>
+    <p class="tagline">🎬 A Blackmagic camera touchscreen monitor and remote that puts settings hidden in the camera's menus on the main screen, one tap away. The whole thing for only <strong>$80</strong> wired or <strong>$120</strong> wireless.</p>
+    <p class="lead">The camera's live picture with its settings on top. Tap one to change it over <strong>Bluetooth LE</strong>. Built on the <strong>M5Stack Tab5</strong>, tested with the <strong>BMPCC6K</strong>. No phone, no app.</p>
+    <a class="btn" href="#install">Install from your browser</a>
+    <a class="btn secondary" href="https://github.com/KenFilms/MagicPilot_Live" target="_blank" rel="noopener">View on GitHub</a>
+  </header>
+
+  <main>
+    <figure>
+      <a href="images/pro-view-hdmi.svg" target="_blank" rel="noopener"><img src="images/pro-view-hdmi.svg" width="1800" height="995" fetchpriority="high"
+           alt="MagicPilot LIVE on the Tab5 in the PRO view, over the camera's live HDMI picture, with each part of the screen labelled"></a>
+      <figcaption>The PRO view over the camera's live HDMI picture, drawn by the firmware's own UI code. Colours show where each setting lives on the camera.</figcaption>
+    </figure>
+
+    <figure>
+      <a href="images/screen-photo.svg" target="_blank" rel="noopener"><img src="images/screen-photo.svg" width="1800" height="710" loading="lazy"
+           alt="MagicPilot LIVE on an M5Stack Tab5 in the wireless configuration, with the HDMI RX, capture adapter, battery, plate and ports labelled"></a>
+      <figcaption>The wireless configuration: the hardware on the Tab5, labelled.</figcaption>
+    </figure>
+
+    <section id="why">
+      <h2>Why a monitor and remote in one?</h2>
+      <p><strong>One screen for picture and settings.</strong> The Tab5 shows what the camera sees and what it is set to, laid out like the camera's own screen, so you can frame, check focus and change exposure without looking away.</p>
+      <p><strong>Everything on the main screen.</strong> Many settings that the BMPCC6K keeps in its menus are one tap away on MagicPilot LIVE's main screen: codec and quality, the slate, clean feed, zebra, focus assist, false colour and guides. Camera presets and the NEAR → FAR focus slider aren't on the camera at all. You change them while you watch the picture, instead of digging through menus.</p>
+      <p><strong>When the camera is out of reach.</strong> On a crane, a jib or a car mount, a wireless HDMI link brings the picture to the Tab5, and Bluetooth LE lets you change settings, pull focus and start recording from where you stand.</p>
+    </section>
+
+    <section id="features">
+      <h2>Features</h2>
+      <div class="grid">
+        <div class="card"><h3>📺 Live picture</h3><p>The camera's HDMI output, full screen in landscape at 30 fps. Spread two fingers to zoom 2× and check focus.</p></div>
+        <div class="card"><h3>📊 Camera status</h3><p>FPS, shutter, iris, timecode, ISO, white balance, tint, LUT, recording and card slots. Tap a value to change it.</p></div>
+        <div class="card"><h3>💾 Camera presets</h3><p>12 named presets kept on the Tab5, and saved to microSD as readable JSON.</p></div>
+        <div class="card"><h3>🎬 Slate</h3><p>The camera's slate as a clapperboard: tap for scene, take, INT/EXT and DAY/NIGHT, hold for every field.</p></div>
+        <div class="card"><h3>🎯 Focus</h3><p>NEAR → FAR focus slider and the camera's one-shot autofocus.</p></div>
+        <div class="card"><h3>🎥 Record</h3><p>Start and stop recording; the timecode turns red while the camera records.</p></div>
+        <div class="card"><h3>⚙️ Record settings</h3><p>Codec and quality, resolution, dynamic range, frame rates and sharpening.</p></div>
+        <div class="card"><h3>📐 Display tools</h3><p>The camera's frame guides, grid and safe area, plus zebra, focus assist and false colour.</p></div>
+        <div class="card"><h3>🔗 Pairing</h3><p>Asks for the camera's PIN once, then reconnects automatically.</p></div>
+      </div>
+    </section>
+
+    <section id="screens">
+      <h2>On the Tab5</h2>
+      <figure>
+        <a href="images/collage.jpg" target="_blank" rel="noopener"><img src="images/collage.jpg" width="2249" height="1541" loading="lazy"
+             alt="MagicPilot LIVE on the Tab5: the LITE view over the camera's live picture while recording, the presets page, and a close-up of the quick slate with scene, take, INT/EXT and DAY/NIGHT"></a>
+        <figcaption>LITE view while recording, the presets page, and the quick slate.</figcaption>
+      </figure>
+    </section>
+
+    <section id="views">
+      <h2>LITE and PRO, with or without HDMI</h2>
+      <p>The VIEW button switches between <strong>LITE</strong>, with fewer and bigger controls, and <strong>PRO</strong>, with the CLEAN FEED … FALSE COLOR buttons, the slate and the CODEC/QUALITY box. With live view off, or without the capture adapter, the Tab5 is a Bluetooth remote with bigger controls.</p>
+      <p>With HDMI input, the CLEAN FEED … FALSE COLOR buttons act on the camera's HDMI output, so they change the video on the Tab5. Without it, they change the view on the camera's own LCD.</p>
+      <figure>
+        <a href="images/views.jpg" target="_blank" rel="noopener"><img src="images/views.jpg" width="1800" height="1545" loading="lazy"
+             alt="The Tab5 screen in LITE and PRO view, with HDMI input showing the live picture and without HDMI input as a remote"></a>
+        <figcaption>Screens drawn by the firmware's own UI code.</figcaption>
+      </figure>
+    </section>
+
+    <section id="hardware">
+      <h2>Hardware</h2>
+      <figure>
+        <a href="images/rig-overview.jpg" target="_blank" rel="noopener"><img src="images/rig-overview.jpg" width="1800" height="1125" loading="lazy"
+             alt="Drawing of the M5Stack Tab5 with a V-mount plate and mini V-mount battery on its back; a wireless HDMI receiver with an HDMI to USB capture adapter plugged into it sits on top, with a braided cable to the Tab5's USB-A port and USB-C power cables from the battery"></a>
+        <figcaption>One way to build it: Tab5 on a V-mount plate with a mini V-mount battery, a wireless HDMI receiver and the capture adapter on top.</figcaption>
+      </figure>
+      <ul>
+        <li><strong>M5Stack Tab5</strong> (ESP32-P4, 5″ 1280×720 touchscreen); its ESP32-C6 handles Bluetooth</li>
+        <li><strong>HDMI to USB capture adapter</strong> (UVC with MJPEG, e.g. MS2109 or MS2130 sticks) in the Tab5's <strong>USB-A</strong> port, the only high-speed port</li>
+        <li><strong>Blackmagic Pocket Cinema Camera 6K</strong> with Bluetooth on (other cameras: see <a href="#compatibility">camera compatibility</a>)</li>
+        <li>Optional: a <strong>wireless HDMI transmitter and receiver</strong> between camera and adapter, a battery, and a FAT32 <strong>microSD card</strong> for presets</li>
+      </ul>
+      <p><strong>Cost</strong> (without the camera and without the M5 Tab battery): about <strong>$80</strong> wired (Tab5, capture adapter and HDMI cable), or about <strong>$120</strong> wireless (with an HDMI transmitter and receiver).</p>
+    </section>
+
+    <section id="install">
+      <h2>Install from your browser</h2>
+      <p>No PlatformIO or ESP-IDF needed. In desktop <strong>Chrome</strong>, <strong>Edge</strong> or <strong>Firefox</strong> (151 or later), connect the Tab5's <strong>USB-C</strong> port to the computer with a USB data cable and close any serial monitors. Click the button and choose the Tab5's port. The installer writes MagicPilot LIVE <strong>v1.0.0</strong>.</p>
+      <esp-web-install-button manifest="install/manifest.json">
+        <button slot="activate" class="btn">Install from your browser</button>
+        <p slot="unsupported" class="notice">This browser can't connect to USB serial devices. Open this page in desktop Chrome, Edge or Firefox 151 or later, or download the firmware file below.</p>
+        <p slot="not-allowed" class="notice">The installer only works when this page is opened over HTTPS.</p>
+      </esp-web-install-button>
+      <ul>
+        <li>Installing clears the Tab5's settings, presets and camera pairing. Presets saved with <strong>SAVE TO SD</strong> stay on the microSD card and come back with <strong>LOAD FROM SD</strong>. Afterwards, pair again with the camera's PIN.</li>
+        <li>The Tab5's ESP32-C6 keeps its factory firmware: only the ESP32-P4 is written.</li>
+      </ul>
+      <details>
+        <summary>Download the firmware file</summary>
+        <p><a href="install/MagicPilot_LIVE-m5stack-tab5.bin" download>MagicPilot_LIVE-m5stack-tab5.bin</a> (v1.0.0) is a complete image, written at address <code>0x0</code>, for example with <a href="https://github.com/espressif/esptool" target="_blank" rel="noopener">esptool</a>:</p>
+        <pre><code>esptool --chip esp32p4 write-flash 0x0 MagicPilot_LIVE-m5stack-tab5.bin</code></pre>
+      </details>
+    </section>
+
+    <section id="build">
+      <h2>Build and flash from source</h2>
+      <p>With <a href="https://github.com/KenFilms/MagicPilot_Live#build-and-flash" target="_blank" rel="noopener">PlatformIO</a> (pioarduino platform):</p>
+      <pre><code>pio run -t upload --upload-port /dev/cu.usbmodemXXXX
+pio device monitor</code></pre>
+      <p>or ESP-IDF 5.5.3 or later:</p>
+      <pre><code>idf.py set-target esp32p4
+idf.py build flash monitor</code></pre>
+      <p>The first time, the Tab5 asks for the 6-digit PIN from the camera's Setup menu, page 6.</p>
+    </section>
+
+    <section id="compatibility">
+      <h2>Camera compatibility</h2>
+      <p>The live picture works with any camera that has an HDMI output. Camera control uses the Blackmagic Camera Control Bluetooth protocol that Blackmagic's Bluetooth cameras share, but only the BMPCC6K is tested.</p>
+      <table>
+        <thead><tr><th>Camera</th><th>Status</th><th>Notes</th></tr></thead>
+        <tbody>
+          <tr><td>Pocket Cinema Camera 6K (BMPCC6K)</td><td>🟢 Tested</td><td></td></tr>
+          <tr><td>Pocket Cinema Camera 6K G2 / 6K Pro</td><td>🟡 Not tested</td><td>Same sensor and modes as the 6K: very likely to work as is</td></tr>
+          <tr><td>Pocket Cinema Camera 4K (BMPCC4K)</td><td>🟡 Not tested</td><td>Status and controls should work; the format menu lists the 6K's modes</td></tr>
+          <tr><td>Other Blackmagic cameras with Bluetooth</td><td>🟡 Not tested</td><td>Basic control should work; resolutions, frame-rate limits and media slots need adapting</td></tr>
+        </tbody>
+      </table>
+      <p>Reports from other cameras are welcome.</p>
+    </section>
+
+    <section id="faq">
+      <h2>Frequently asked questions</h2>
+      <details>
+        <summary>How do I install MagicPilot LIVE on the M5Stack Tab5?</summary>
+        <p>Open the <a href="#install">browser installer</a> in desktop Chrome, Edge or Firefox, connect the Tab5's USB-C port with a USB data cable, click Install and choose the Tab5's port. No build tools are needed. To build it yourself, use PlatformIO or ESP-IDF 5.5.3 or later.</p>
+      </details>
+      <details open>
+        <summary>How do I see a Blackmagic Pocket Cinema Camera 6K's picture on the M5Stack Tab5?</summary>
+        <p>Plug an HDMI to USB capture adapter (UVC with MJPEG, such as MS2109 or MS2130 sticks) into the Tab5's USB-A port and connect it to the camera's HDMI output, by cable or through a wireless HDMI transmitter and receiver. MagicPilot LIVE shows the picture at about 30 fps under the camera overlay.</p>
+      </details>
+      <details>
+        <summary>Does it work without the HDMI picture?</summary>
+        <p>Yes. With live view off, or without the capture adapter, the Tab5 is a Bluetooth remote with bigger controls.</p>
+      </details>
+      <details>
+        <summary>Do I need a phone or the Blackmagic Camera app?</summary>
+        <p>No. The Tab5 talks to the camera directly over Bluetooth LE through its ESP32-C6. It asks for the camera's PIN once, then reconnects automatically.</p>
+      </details>
+      <details>
+        <summary>Which Blackmagic cameras are supported?</summary>
+        <p>The Blackmagic Pocket Cinema Camera 6K is tested. The 6K G2 and 6K Pro share its sensor and modes and are very likely to work as is. On the Pocket 4K and other Blackmagic Bluetooth cameras, status and controls should work, but the resolutions, frame-rate limits and media slots are the 6K's. The live picture works with any camera that has an HDMI output.</p>
+      </details>
+      <details>
+        <summary>What can't be changed over Bluetooth?</summary>
+        <p>The BMPCC6K refuses switching between BRAW and ProRes, ProRes resolutions, Film dynamic range and the LUT over Bluetooth; the Tab5 tells you to set those on the camera. It doesn't send card names, capacity, audio levels, custom white balance, zebra, focus assist, false colour or playback, so the Tab5 can't show them.</p>
+      </details>
+      <details>
+        <summary>Is MagicPilot LIVE free?</summary>
+        <p>Yes. MagicPilot LIVE is open-source firmware licensed under the <a href="https://github.com/KenFilms/MagicPilot_Live/blob/main/LICENSE" target="_blank" rel="noopener">LGPL-2.1</a>.</p>
+      </details>
+    </section>
+  </main>
+
+  <footer>
+    <p>⚠️ Use at your own risk. MagicPilot LIVE is provided "as is" without warranty. See the <a href="https://github.com/KenFilms/MagicPilot_Live#disclaimer" target="_blank" rel="noopener">full disclaimer</a>.</p>
+    <p>MagicPilot LIVE is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Blackmagic Design Pty. Ltd. Blackmagic Design, Blackmagic Pocket Cinema Camera, BMPCC, and related names and trademarks are the property of Blackmagic Design Pty. Ltd.</p>
+    <p>© KenFilms · <a href="https://github.com/KenFilms/MagicPilot_Live" target="_blank" rel="noopener">github.com/KenFilms/MagicPilot_Live</a> · Camera protocol from <a href="https://kenfilms.github.io/MagicPilot_Remote/" target="_blank" rel="noopener">MagicPilot Remote</a></p>
+  </footer>
+  <script type="module" src="https://unpkg.com/esp-web-tools@10.5.2/dist/web/install-button.js?module"></script>
+<!-- Page counter for the GitHub traffic dashboard (Github_Dashboard/deploy/page-counter.html).
+     Counts page visits (once per page and browser session, sent with only the name of the site
+     the visitor came from) and, on web-flasher pages, finished / failed installs and .bin clicks.
+     Anonymous: no cookies, nothing about the visitor is kept, the server stores no IP address.
+     Add or update it with: python3 deploy/install-counter.py <repo-name> <page.html>... -->
+<script>
+(function () {
+  var REPO = 'MagicPilot_Live', ENDPOINT = 'https://count.204-168-207-90.sslip.io/';
+  function ping(path, params) {
+    params.p = REPO;
+    var url = ENDPOINT + path + '?' + new URLSearchParams(params);
+    try { if (navigator.sendBeacon && navigator.sendBeacon(url)) return; } catch (e) {}
+    try { fetch(url, { method: 'POST', mode: 'no-cors', keepalive: true }); } catch (e) {}
+  }
+  // One visit per page and browser session (reloads do not count again); crawlers are skipped.
+  if (!navigator.webdriver && !/bot|crawl|spider|slurp|headless|lighthouse/i.test(navigator.userAgent)) {
+    var seen = false, key = 'page-counter:' + location.pathname;
+    try { seen = !!sessionStorage.getItem(key); sessionStorage.setItem(key, '1'); } catch (e) {}
+    if (!seen) {
+      var from = '';
+      try { from = document.referrer ? new URL(document.referrer).hostname : ''; } catch (e) {}
+      ping('view', { u: location.pathname, r: from });
+    }
+  }
+  document.addEventListener('click', function (e) {
+    var a = e.target.closest && e.target.closest('a[href$=".bin"]');
+    if (a) ping('download', { f: a.getAttribute('href').split('/').pop() });
+  }, true);
+  // Web-flasher pages only. ESP Web Tools has no public "flash finished" event; its dialog
+  // keeps the result in _installState.
+  if (!document.querySelector('esp-web-install-button')) return;
+  var reported = new WeakSet();
+  setInterval(function () {
+    var dialogs = document.querySelectorAll('ewt-install-dialog');
+    for (var i = 0; i < dialogs.length; i++) {
+      var s = dialogs[i]._installState;
+      if (!s || reported.has(s) || (s.state !== 'finished' && s.state !== 'error')) continue;
+      reported.add(s);
+      ping('flash', { s: s.state === 'finished' ? 'ok' : 'fail', c: s.chipFamily || '',
+        v: (s.manifest && s.manifest.version) || '' });
+    }
+  }, 1000);
+})();
+</script>
+</body>
+</html>
