@@ -16,6 +16,7 @@
 #include <ctype.h>
 #include <math.h>
 #include "overlay.h"
+#include "esp_log.h"
 #include "gfx.h"
 #include "fonts.h"
 #include "ui_draw.h"
@@ -149,19 +150,67 @@ static const layout_t *L = &LAYOUT_LIVE;
 #define C_DARK_GREY     0x404040
 #define C_VIOLET        0x8A2BE2    /* the view button in the advanced view */
 
+/* The fingerprints of the screen as drawn (gfx_hash_start), valid while nothing but ui_draw_all() and
+   ui_draw_changed() has drawn since */
+static uint64_t s_tiles[GFX_TILES];
+static bool s_tiles_valid;
+
+/* The parts drawn on their own change the screen without new fingerprints */
+static void tiles_stale(void)
+{
+    s_tiles_valid = false;
+}
+
 /* ---- The Tab5's frame guides, grid and safe area over the picture ---- */
 
 static const ui_model_t *s_guides_model;    /* the model the guides are drawn for (use_layout) */
 
-/* The frame guide (its ratio's mask, opacity as set, and edge lines), grid and safe area, over the whole
-   picture (it fills the view); only with a picture, on the main screen and not zoomed */
-static void draw_guides(void)
+#define GUIDE_AREAS_MAX 16              /* rectangles of one set of guides: up to 4 + 6 + 4 */
+
+/* A guide's rectangle as ui_draw_guides_changed() collects it: area and what is drawn there */
+typedef struct {
+    int x, y, w, h;
+    uint32_t rgb;
+    uint8_t a;
+} guide_area_t;
+
+static guide_area_t *s_areas;                /* collecting the guides' areas instead of drawing them, if not NULL */
+static int s_area_n, s_area_max;
+
+/* A rectangle of a guide: drawn, or collected */
+static void guide_fill(int x, int y, int w, int h, uint32_t rgb, uint8_t a)
 {
-    const ui_model_t *m = s_guides_model;
-    if (!m || !m->live || m->page != PAGE_NONE || m->zoomed) {
+    if (!s_areas) {
+        gfx_fill(x, y, w, h, rgb, a);
+    } else if (s_area_n < s_area_max) {
+        s_areas[s_area_n] = (guide_area_t){x, y, w, h, rgb, a};
+    }
+    if (s_areas) {
+        s_area_n++;                         /* counts past s_area_max: too many to collect */
+    }
+}
+
+/* The safe area's frame: drawn, or collected as the strips along its edges that the outline covers */
+static void guide_frame(int x, int y, int w, int h)
+{
+    if (!s_areas) {
+        gfx_rrect_stroke(x, y, w, h, 0, 2, C_WHITE, 170);
         return;
     }
-    const ui_settings_t *s = &m->set;
+    const int e = 4;                        /* the line (2) and its anti-aliasing */
+    guide_fill(x, y, w, e, C_WHITE, 170);
+    guide_fill(x, y + h - e, w, e, C_WHITE, 170);
+    guide_fill(x, y + e, e, h - 2 * e, C_WHITE, 170);
+    guide_fill(x + w - e, y + e, e, h - 2 * e, C_WHITE, 170);
+}
+
+/* The frame guide (its ratio's mask, opacity as set, and edge lines), grid and safe area of settings s, over the
+   whole picture (it fills the view); only with a picture, on the main screen and not zoomed */
+static void guides(const ui_model_t *m, const ui_settings_t *s)
+{
+    if (!m->live || m->page != PAGE_NONE || m->zoomed) {
+        return;
+    }
     float a, b;
     if (s->guides && sscanf(UI_GUIDE_RATIOS[s->guide_ratio].label, "%f:%f", &a, &b) == 2 && a > 0 && b > 0) {
         const float r = a / b, view = (float)W / H;
@@ -171,34 +220,42 @@ static void draw_guides(void)
         const uint8_t mask = quarters >= 4 ? 255 : (uint8_t)(quarters * 64);
         if (r > view + 0.01f) {
             const int bar = (H - (int)lroundf(W / r)) / 2;
-            gfx_fill(0, 0, W, bar, 0, mask);
-            gfx_fill(0, H - bar, W, bar, 0, mask);
-            gfx_fill(0, bar - 1, W, 2, C_WHITE, 170);
-            gfx_fill(0, H - bar - 1, W, 2, C_WHITE, 170);
+            guide_fill(0, 0, W, bar, 0, mask);
+            guide_fill(0, H - bar, W, bar, 0, mask);
+            guide_fill(0, bar - 1, W, 2, C_WHITE, 170);
+            guide_fill(0, H - bar - 1, W, 2, C_WHITE, 170);
         } else if (r < view - 0.01f) {
             const int bar = (W - (int)lroundf(H * r)) / 2;
-            gfx_fill(0, 0, bar, H, 0, mask);
-            gfx_fill(W - bar, 0, bar, H, 0, mask);
-            gfx_fill(bar - 1, 0, 2, H, C_WHITE, 170);
-            gfx_fill(W - bar - 1, 0, 2, H, C_WHITE, 170);
+            guide_fill(0, 0, bar, H, 0, mask);
+            guide_fill(W - bar, 0, bar, H, 0, mask);
+            guide_fill(bar - 1, 0, 2, H, C_WHITE, 170);
+            guide_fill(W - bar - 1, 0, 2, H, C_WHITE, 170);
         }
     }
     if (s->grid) {
         /* grid_style 0 thirds, 1 centre cross, 2 both */
         if (s->grid_style != 1) {
             for (int i = 1; i <= 2; i++) {
-                gfx_fill(W * i / 3 - 1, 0, 2, H, C_WHITE, 140);
-                gfx_fill(0, H * i / 3 - 1, W, 2, C_WHITE, 140);
+                guide_fill(W * i / 3 - 1, 0, 2, H, C_WHITE, 140);
+                guide_fill(0, H * i / 3 - 1, W, 2, C_WHITE, 140);
             }
         }
         if (s->grid_style != 0) {
-            gfx_fill(W / 2 - 30, H / 2 - 1, 60, 2, C_WHITE, 200);
-            gfx_fill(W / 2 - 1, H / 2 - 30, 2, 60, C_WHITE, 200);
+            guide_fill(W / 2 - 30, H / 2 - 1, 60, 2, C_WHITE, 200);
+            guide_fill(W / 2 - 1, H / 2 - 30, 2, 60, C_WHITE, 200);
         }
     }
     if (s->safe) {
         const int sw = W * s->safe_pct / 100, sh = H * s->safe_pct / 100;
-        gfx_rrect_stroke((W - sw) / 2, (H - sh) / 2, sw, sh, 0, 2, C_WHITE, 170);
+        guide_frame((W - sw) / 2, (H - sh) / 2, sw, sh);
+    }
+}
+
+/* The clear hook: the guides under whatever is cleared */
+static void draw_guides(void)
+{
+    if (s_guides_model) {
+        guides(s_guides_model, &s_guides_model->set);
     }
 }
 
@@ -796,6 +853,17 @@ static void top_item(int x, const char *label, const char *value, bool sel)
     gfx_text(&font_26s, x, VALUE_BASE, value, sel ? C_ORANGE : C_WHITE, 255);
 }
 
+/* Buttons show pressed while the finger is on them, as the keyboard's keys: filled grey, outlined
+   white, with a white label */
+#define C_DOWN          C_GREY
+#define C_DOWN_LINE     C_WHITE
+
+/* The control of kind k with this index is under the finger (ui_model_t down) */
+static bool is_down(const ui_model_t *m, ui_hit_kind_t k, int index)
+{
+    return m->down == k && m->down_index == index;
+}
+
 /* A box over the picture: 50 % black, outlined */
 static void shaded_box(int x, int y, int w, int h, int r, float t, uint32_t line)
 {
@@ -926,6 +994,7 @@ static void view_badge(const ui_model_t *m)
 
 void ui_draw_power(const ui_model_t *m)
 {
+    tiles_stale();
     gfx_clear(X_PWR - 4, 0, 68, TOP_H);
     power_badge(m);
 }
@@ -948,6 +1017,7 @@ static void value_text(const ui_model_t *m, ui_popup_t popup, int i, char *out, 
    compensation, and the white balance shift that of the BMPCC6K's tint */
 void ui_draw_top(const ui_model_t *m)
 {
+    tiles_stale();
     gfx_clear(0, 0, W, TOP_H);
     const bool on = connected(m);
     const cam_state_t *c = &m->cam;
@@ -1020,11 +1090,7 @@ void ui_draw_top(const ui_model_t *m)
 #define MON_FONT        (&font_20s)
 
 static const char *const MON_LABELS[MON_COUNT] = {
-#if VTOOLS_ENABLED
-    "CLEAN FEED", "ZEBRA", "GUIDE", "GRID", "SAFE AREA", "FALSE COLOR",
-#else
-    "CLEAN FEED", "GUIDE", "GRID", "SAFE AREA",
-#endif
+    "CLEAN FEED", "GUIDE", "GRID", "SAFE AREA", "FALSE COLOR", "PEAKING",
 };
 
 /* Left edge and width of a button */
@@ -1049,21 +1115,24 @@ static void mon_button_pos(int i, int *x, int *w)
     *w = (int)lroundf(fx + gfx_text_width(MON_FONT, MON_LABELS[i]) + pad) - *x;
 }
 
-/* Clean feed (every overlay off), and the Tab5's own overlays, drawn over the picture */
-bool ui_mon_state(const ui_model_t *m, int i)
+/* Button i is on with the settings s: clean feed (every overlay off), and the Tab5's own overlays, drawn over the
+   picture or into it */
+static bool mon_state(const ui_settings_t *s, int i)
 {
-    const ui_settings_t *s = &m->set;
     switch (i) {
     case MON_CLEAN_FEED:   return s->clean_feed;
-#if VTOOLS_ENABLED
-    case MON_ZEBRA:        return s->video_tools & UI_VT_ZEBRA;
-    case MON_FALSE_COLOR:  return s->video_tools & UI_VT_FALSE_COLOR;
-#endif
     case MON_GUIDE:        return s->guides;
     case MON_GRID:         return s->grid;
     case MON_SAFE_AREA:    return s->safe;
+    case MON_FALSE_COLOR:  return s->video_tools & UI_VT_FALSE_COLOR;
+    case MON_PEAKING:      return s->video_tools & UI_VT_PEAKING;
     default:               return false;
     }
+}
+
+bool ui_mon_state(const ui_model_t *m, int i)
+{
+    return mon_state(&m->set, i);
 }
 
 /* The on/off buttons under the status bar */
@@ -1143,6 +1212,7 @@ static void draw_rec_time(const ui_model_t *m)
 
 void ui_draw_rec_time(const ui_model_t *m)
 {
+    tiles_stale();
     if (m->page != PAGE_NONE || m->toast[0] || m->rec_secs < 0) {
         return;
     }
@@ -1155,6 +1225,7 @@ void ui_draw_rec_time(const ui_model_t *m)
    on/off buttons in the band under the status bar */
 void ui_draw_status(const ui_model_t *m)
 {
+    tiles_stale();
     /* With the strip under the band, where messages go in the advanced view */
     use_layout(m);
     gfx_clear(0, STATUS_Y, W, L->status_h);
@@ -1188,6 +1259,7 @@ void ui_draw_status(const ui_model_t *m)
 
 void ui_draw_m5bat(const ui_model_t *m)
 {
+    tiles_stale();
     if (m->page != PAGE_NONE) {
         return;
     }
@@ -1399,6 +1471,7 @@ void ui_m5bat_text(const ui_model_t *m, char *out, size_t size)
 
 void ui_draw_record(const ui_model_t *m)
 {
+    tiles_stale();
     if (m->popup != POP_NONE || m->page != PAGE_NONE) {
         return;
     }
@@ -1409,6 +1482,7 @@ void ui_draw_record(const ui_model_t *m)
 
 void ui_draw_slots(const ui_model_t *m)
 {
+    tiles_stale();
     if (m->popup != POP_NONE || m->page != PAGE_NONE) {
         return;
     }
@@ -1470,6 +1544,7 @@ static void draw_preset_button(const ui_model_t *m)
 
 void ui_draw_preset_name(const ui_model_t *m)
 {
+    tiles_stale();
     if (m->popup != POP_NONE || m->page != PAGE_NONE) {
         return;
     }
@@ -1513,6 +1588,7 @@ static void draw_focus(const ui_model_t *m)
 
 void ui_draw_focus(const ui_model_t *m)
 {
+    tiles_stale();
     if (m->popup != POP_NONE || m->page != PAGE_NONE) {
         return;
     }
@@ -1601,6 +1677,7 @@ static void draw_format(const ui_model_t *m)
 
 void ui_draw_format(const ui_model_t *m)
 {
+    tiles_stale();
     if (m->popup != POP_NONE || m->page != PAGE_NONE || m->set.simple_view) {
         return;
     }
@@ -1645,6 +1722,28 @@ static int pb_neighbour(const ui_model_t *m, int b)
     return m->clip_shown >= 0 && i >= 0 && i < m->clip_n ? i : -1;
 }
 
+/* Where playback button b is (ui_pb_t: LIVE, PREV, NEXT or LIST) */
+static void pb_button_rect(int b, int *x, int *y, int *w, int *h)
+{
+    *x = b == PB_LIVE ? PB_LIVE_X : b == PB_LIST ? PB_LIST_X : pb_x(b);
+    *w = b == PB_LIVE || b == PB_LIST ? PB_SIDE_W : PB_BTN_W;
+    *y = ROW_CY - PB_BTN_H / 2;
+    *h = PB_BTN_H;
+}
+
+/* A playback button's box: pressed (C_DOWN, outlined white), or shaded, outlined grey (dark grey: nothing to go to) */
+static void pb_box(const ui_model_t *m, int b, bool enabled)
+{
+    int x, y, w, h;
+    pb_button_rect(b, &x, &y, &w, &h);
+    if (is_down(m, HIT_PLAYBACK, b)) {
+        gfx_rrect(x, y, w, h, S(8), C_DOWN, 255);
+        gfx_rrect_stroke(x, y, w, h, S(8), 2, C_DOWN_LINE, 255);
+    } else {
+        shaded_box(x, y, w, h, S(8), 2, enabled ? C_GREY : C_DARK_GREY);
+    }
+}
+
 /* Playback panel in place of the bottom bar: the clip shown, then LIVE, previous, next and LIST */
 static void draw_playback(const ui_model_t *m)
 {
@@ -1668,15 +1767,15 @@ static void draw_playback(const ui_model_t *m)
 
     /* LIVE, the clip before and after, LIST */
     gfx_set(0, ROW_Y, W, H - ROW_Y, 0, SHADE_A);
-    const int by = ROW_CY - PB_BTN_H / 2;
-    shaded_box(PB_LIVE_X, by, PB_SIDE_W, PB_BTN_H, S(8), 2, C_GREY);
+    pb_box(m, PB_LIVE, true);
     gfx_text_at(L->f20, PB_LIVE_X + PB_SIDE_W / 2, ROW_CY + L->f20->cap_h / 2, GFX_CENTER, "LIVE", C_WHITE, 255);
-    shaded_box(PB_LIST_X, by, PB_SIDE_W, PB_BTN_H, S(8), 2, C_GREY);
+    pb_box(m, PB_LIST, true);
     gfx_text_at(L->f20, PB_LIST_X + PB_SIDE_W / 2, ROW_CY + L->f20->cap_h / 2, GFX_CENTER, "LIST", C_WHITE, 255);
     for (int b = PB_PREV; b <= PB_NEXT; b += PB_NEXT - PB_PREV) {
-        const bool can = pb_neighbour(m, b) >= 0;
-        shaded_box(pb_x(b), by, PB_BTN_W, PB_BTN_H, S(8), 2, can ? C_GREY : C_DARK_GREY);
-        pb_icon(b, pb_x(b) + PB_BTN_W / 2.0f, ROW_CY, S(22), false, can ? C_WHITE : C_DIM);
+        /* Pressed, it stays lit while it shows the last clip it went to */
+        const bool lit = pb_neighbour(m, b) >= 0 || is_down(m, HIT_PLAYBACK, b);
+        pb_box(m, b, lit);
+        pb_icon(b, pb_x(b) + PB_BTN_W / 2.0f, ROW_CY, S(22), false, lit ? C_WHITE : C_DIM);
     }
 }
 
@@ -2249,6 +2348,7 @@ static void draw_panel(const ui_model_t *m)
 
 void ui_draw_bottom(const ui_model_t *m)
 {
+    tiles_stale();
     if (m->page != PAGE_NONE) {
         return;
     }
@@ -2292,6 +2392,12 @@ static void pin_key_pos(int k, int *x, int *y)
     *y = PIN_KEY_Y + (k / 3) * (PIN_KEY_H + PIN_GAP);
 }
 
+/* The HIT_PIN_KEY index of key k: the digits 1..9, 10 (DEL), 0 and 11 (OK) */
+static int pin_key_index(int k)
+{
+    return k == 9 ? 10 : k == 10 ? 0 : k == 11 ? 11 : k + 1;
+}
+
 /* PIN entry for pairing: six digit boxes (the next one outlined), the keypad with OK once all six are in, Cancel */
 static void draw_pin_page(const ui_model_t *m)
 {
@@ -2314,11 +2420,19 @@ static void draw_pin_page(const ui_model_t *m)
         pin_key_pos(k, &x, &y);
         const bool ok = k == 11;
         const bool enabled = !ok || m->pin_len == 6;
-        gfx_rrect(x, y, PIN_KEY_W, PIN_KEY_H, 10, ok && enabled ? C_BLUE : C_CELL, 255);
+        const bool down = is_down(m, HIT_PIN_KEY, pin_key_index(k));
+        gfx_rrect(x, y, PIN_KEY_W, PIN_KEY_H, 10, down ? C_DOWN : ok && enabled ? C_BLUE : C_CELL, 255);
+        if (down) {
+            gfx_rrect_stroke(x, y, PIN_KEY_W, PIN_KEY_H, 10, 2, C_DOWN_LINE, 255);
+        }
         gfx_text_at(k == 9 || ok ? &font_26s : &font_32s, x + PIN_KEY_W / 2, y + PIN_KEY_H / 2 + 11, GFX_CENTER,
-                    keys[k], enabled ? C_WHITE : C_DIM, 255);
+                    keys[k], enabled || down ? C_WHITE : C_DIM, 255);
     }
-    gfx_rrect_stroke(PIN_CANCEL_X, PIN_CANCEL_Y, PIN_CANCEL_W, PIN_CANCEL_H, 8, 2, C_LABEL, 255);
+    if (is_down(m, HIT_PIN_CANCEL, 0)) {
+        gfx_rrect(PIN_CANCEL_X, PIN_CANCEL_Y, PIN_CANCEL_W, PIN_CANCEL_H, 8, C_DOWN, 255);
+    }
+    gfx_rrect_stroke(PIN_CANCEL_X, PIN_CANCEL_Y, PIN_CANCEL_W, PIN_CANCEL_H, 8, 2,
+                     is_down(m, HIT_PIN_CANCEL, 0) ? C_DOWN_LINE : C_LABEL, 255);
     gfx_text_at(&font_20s, PIN_CANCEL_X + PIN_CANCEL_W / 2, PIN_CANCEL_Y + PIN_CANCEL_H / 2 + 8, GFX_CENTER, "Cancel",
                 C_WHITE, 255);
 }
@@ -2349,7 +2463,6 @@ typedef struct {
 #define RT_STATUS_Y     92              /* the link's state */
 #define RT_STEP_Y       164             /* the steps, one under the other */
 #define RT_STEP_DY      64
-#define RT_STEPS        3
 #define RT_SPLIT_Y      362             /* between the halves */
 #define RT_LV_Y         404             /* the live view's buttons */
 #define RT_LV_W         196
@@ -2445,9 +2558,15 @@ static void preset_card_pos(int r, int *x, int *y)
     *y = PS_ROW_Y + (r % PS_ROWS) * PS_ROW_DY;
 }
 
-/* SAVE, LOAD or CLEAR; the outline is only drawn where it differs from the fill */
-static void action_button(int x, int y, uint32_t fill, uint32_t outline, uint32_t text_col, const char *label)
+/* SAVE, LOAD or CLEAR, down while pressed; the outline is only drawn where it differs from the fill */
+static void action_button(int x, int y, uint32_t fill, uint32_t outline, uint32_t text_col, const char *label,
+                          bool down)
 {
+    if (down) {
+        fill = C_DOWN;
+        outline = C_DOWN_LINE;
+        text_col = C_WHITE;
+    }
     gfx_rrect(x, y, PS_BTN_W, PS_BTN_H, 8, fill, 255);
     if (outline != fill) {
         gfx_rrect_stroke(x, y, PS_BTN_W, PS_BTN_H, 8, 2, outline, 255);
@@ -2504,10 +2623,11 @@ static void draw_preset_card(const ui_model_t *m, int i, int r)
     }
     const int bx = x + PS_BTN_X, by = y + PS_BTN_Y;
     const bool armed = m->preset_armed == i;
-    action_button(bx, by, C_CONNECT, C_CONNECT, C_WHITE, "SAVE");
-    action_button(bx + PS_BTN_DX, by, 0, p->used ? C_GREEN : C_GREY, p->used ? C_WHITE : C_GREY, "LOAD");
+    action_button(bx, by, C_CONNECT, C_CONNECT, C_WHITE, "SAVE", is_down(m, HIT_PRESETS_SAVE, i));
+    action_button(bx + PS_BTN_DX, by, 0, p->used ? C_GREEN : C_GREY, p->used ? C_WHITE : C_GREY, "LOAD",
+                  is_down(m, HIT_PRESETS_LOAD, i));
     action_button(bx + 2 * PS_BTN_DX, by, armed ? C_RED : 0, armed || p->used ? C_RED : C_GREY,
-                  armed || p->used ? C_WHITE : C_GREY, armed ? "SURE?" : "CLEAR");
+                  armed || p->used ? C_WHITE : C_GREY, armed ? "SURE?" : "CLEAR", is_down(m, HIT_PRESETS_CLEAR, i));
 }
 
 /* Title bar of the presets and keyboard pages: name and Tab5 battery on the left, title in the middle */
@@ -2536,12 +2656,15 @@ static int tab_x(int n, int w, int i)
     return W / 2 - n * w / 2 + i * w;
 }
 
-/* Draws the tabs with these labels, sel the selected one */
-static void draw_tabs(const char *const tabs[], int n, int w, int inset, int sel)
+/* Draws the tabs with these labels, sel the selected one, down the one pressed (-1: none) */
+static void draw_tabs(const char *const tabs[], int n, int w, int inset, int sel, int down)
 {
     for (int i = 0; i < n; i++) {
         const int x = tab_x(n, w, i);
-        gfx_text_at(&font_23s, x + w / 2, 36, GFX_CENTER, tabs[i], i == sel ? C_ORANGE : C_WHITE, 255);
+        if (i == down) {
+            gfx_rrect(x + inset / 2, 6, w - inset, TITLE_H - 14, 8, C_DOWN, 255);
+        }
+        gfx_text_at(&font_23s, x + w / 2, 36, GFX_CENTER, tabs[i], i == sel && i != down ? C_ORANGE : C_WHITE, 255);
         if (i == sel) {
             gfx_fill(x + inset, TITLE_H - 6, w - 2 * inset, 4, C_ORANGE, 255);
         }
@@ -2559,10 +2682,13 @@ static int tab_at(int n, int w, int x)
     return -1;
 }
 
-/* A button in the bar at the bottom; red while it waits for a second tap, as CLEAR */
-static void bar_button(int x, int w, const char *label, bool armed)
+/* A button in the bar at the bottom, down while pressed; red while it waits for a second tap, as CLEAR */
+static void bar_button(int x, int w, const char *label, bool armed, bool down)
 {
-    if (armed) {
+    if (down) {
+        gfx_rrect(x, BAR_Y, w, BAR_H, 8, C_DOWN, 255);
+        gfx_rrect_stroke(x, BAR_Y, w, BAR_H, 8, 2, C_DOWN_LINE, 255);
+    } else if (armed) {
         gfx_rrect(x, BAR_Y, w, BAR_H, 8, C_RED, 255);
     } else {
         gfx_rrect_stroke(x, BAR_Y, w, BAR_H, 8, 2, C_GREY, 255);
@@ -2579,24 +2705,27 @@ static int back_x(const ui_model_t *m)
 /* BACK in the bar at the bottom of the page */
 static void back_button(const ui_model_t *m)
 {
-    bar_button(back_x(m), BAR_BACK_W, "BACK", false);
+    bar_button(back_x(m), BAR_BACK_W, "BACK", false, is_down(m, HIT_PAGE_BACK, 0));
 }
 
-/* < or >, grey on the first or last page */
-static void page_button(int x, bool next, bool enabled)
+/* < or >, grey on the first or last page, down while pressed */
+static void page_button(int x, bool next, bool enabled, bool down)
 {
-    gfx_rrect_stroke(x, BAR_Y, BAR_ARROW_W, BAR_H, 8, 2, C_GREY, 255);
-    chevron(x + BAR_ARROW_W / 2, BAR_Y + BAR_H / 2, next, enabled ? C_WHITE : C_GREY);
+    if (down) {
+        gfx_rrect(x, BAR_Y, BAR_ARROW_W, BAR_H, 8, C_DOWN, 255);
+    }
+    gfx_rrect_stroke(x, BAR_Y, BAR_ARROW_W, BAR_H, 8, 2, down ? C_DOWN_LINE : C_GREY, 255);
+    chevron(x + BAR_ARROW_W / 2, BAR_Y + BAR_H / 2, next, enabled || down ? C_WHITE : C_GREY);
 }
 
-/* "PAGE n / m" centred on cx, < and > on the right */
-static void pager(int cx, int page, int pages)
+/* "PAGE n / m" of m's page centred on cx, < and > on the right */
+static void pager(const ui_model_t *m, int cx, int page, int pages)
 {
     char pg[24];
     snprintf(pg, sizeof(pg), "PAGE %d / %d", page + 1, pages);
     gfx_text_at(&font_20s, cx, BAR_Y + BAR_H / 2 + 7, GFX_CENTER, pg, C_WHITE, 255);
-    page_button(BAR_PREV_X, false, page > 0);
-    page_button(BAR_NEXT_X, true, page + 1 < pages);
+    page_button(BAR_PREV_X, false, page > 0, is_down(m, HIT_PAGE_PREV, 0));
+    page_button(BAR_NEXT_X, true, page + 1 < pages, is_down(m, HIT_PAGE_NEXT, 0));
 }
 
 /* The link: "Connected to" the camera, or what is going on */
@@ -2636,9 +2765,10 @@ static void draw_presets_page(const ui_model_t *m)
     }
     back_button(m);
     const bool armed = m->preset_armed == UI_PRESET_ARMED_SD;
-    bar_button(PS_SD_SAVE_X, PS_SD_W, "SAVE TO SD", false);
-    bar_button(PS_SD_LOAD_X, PS_SD_W, armed ? "REPLACE ALL?" : "LOAD FROM SD", armed);
-    pager((PS_SD_LOAD_X + PS_SD_W + BAR_PREV_X) / 2, m->preset_page, ui_page_count(m));
+    bar_button(PS_SD_SAVE_X, PS_SD_W, "SAVE TO SD", false, is_down(m, HIT_PRESETS_SD_SAVE, 0));
+    bar_button(PS_SD_LOAD_X, PS_SD_W, armed ? "REPLACE ALL?" : "LOAD FROM SD", armed,
+               is_down(m, HIT_PRESETS_SD_LOAD, 0));
+    pager(m, (PS_SD_LOAD_X + PS_SD_W + BAR_PREV_X) / 2, m->preset_page, ui_page_count(m));
     status_bar(m);
 }
 
@@ -2646,11 +2776,17 @@ static void draw_presets_page(const ui_model_t *m)
 
 #define MENU_TAB_W      200
 
-/* Option: MagicPilot_Remote's value cell, a grey outline, orange when selected */
-static void menu_cell(int x, int y, int w, int h, const char *text, const char *sub, bool sel, bool enabled)
+/* Option: MagicPilot_Remote's value cell, a grey outline, orange when selected; down while pressed */
+static void menu_cell(int x, int y, int w, int h, const char *text, const char *sub, bool sel, bool enabled,
+                      bool down)
 {
-    gfx_rrect_stroke(x, y, w, h, 6, sel ? 3 : 2, sel ? C_ORANGE : enabled ? C_GREY : C_DARK_GREY, 255);
-    const uint32_t col = !enabled ? C_GREY : sel ? C_ORANGE : C_WHITE;
+    if (down) {
+        gfx_rrect(x, y, w, h, 6, C_DOWN, 255);
+        gfx_rrect_stroke(x, y, w, h, 6, 2, C_DOWN_LINE, 255);
+    } else {
+        gfx_rrect_stroke(x, y, w, h, 6, sel ? 3 : 2, sel ? C_ORANGE : enabled ? C_GREY : C_DARK_GREY, 255);
+    }
+    const uint32_t col = down ? C_WHITE : !enabled ? C_GREY : sel ? C_ORANGE : C_WHITE;
     const char *nl = strchr(text, '\n');
     if (sub) {
         /* Resolutions: the name, the size in pixels under it; after a line break a smaller grey line */
@@ -2660,9 +2796,10 @@ static void menu_cell(int x, int y, int w, int h, const char *text, const char *
         const int total = font_29s.cap_h + 11 + font_17b.cap_h + (nl2 ? 9 + font_15b.cap_h : 0);
         const int base = y + (h - total) / 2 + font_29s.cap_h, base2 = base + 11 + font_17b.cap_h;
         gfx_text_at(&font_29s, x + w / 2, base, GFX_CENTER, text, col, 255);
-        gfx_text_at(&font_17b, x + w / 2, base2, GFX_CENTER, size, enabled ? C_LABEL : C_GREY, 255);
+        gfx_text_at(&font_17b, x + w / 2, base2, GFX_CENTER, size, down ? C_WHITE : enabled ? C_LABEL : C_GREY, 255);
         if (nl2) {
-            gfx_text_at(&font_15b, x + w / 2, base2 + 9 + font_15b.cap_h, GFX_CENTER, nl2 + 1, C_GREY, 255);
+            gfx_text_at(&font_15b, x + w / 2, base2 + 9 + font_15b.cap_h, GFX_CENTER, nl2 + 1, down ? C_WHITE : C_GREY,
+                        255);
         }
     } else if (nl) {
         /* Two lines at the line break */
@@ -2681,11 +2818,14 @@ static void menu_section(int x, int y, const char *title)
     gfx_text(&font_17b, x, y, title, C_GREY, 255);
 }
 
-/* < or > beside a value, as MagicPilot_Remote's - and + buttons */
-static void menu_step(const menu_cell_t *e, bool next, bool enabled)
+/* < or > beside a value, as MagicPilot_Remote's - and + buttons; down while pressed */
+static void menu_step(const menu_cell_t *e, bool next, bool enabled, bool down)
 {
-    gfx_rrect_stroke(e->x, e->y, e->w, e->h, 8, 2, enabled ? C_WHITE : C_DARK_GREY, 255);
-    chevron(e->x + e->w / 2, e->y + e->h / 2, next, enabled ? C_WHITE : C_GREY);
+    if (down) {
+        gfx_rrect(e->x, e->y, e->w, e->h, 8, C_DOWN, 255);
+    }
+    gfx_rrect_stroke(e->x, e->y, e->w, e->h, 8, 2, down ? C_DOWN_LINE : enabled ? C_WHITE : C_DARK_GREY, 255);
+    chevron(e->x + e->w / 2, e->y + e->h / 2, next, enabled || down ? C_WHITE : C_GREY);
 }
 
 /* REMOTE tab: the number of a setup step in a disc, a tick once it is done, orange where the link's problem is */
@@ -2708,8 +2848,9 @@ static void step_badge(int cx, int cy, int step, bool done, bool problem)
 }
 
 /*
- * REMOTE tab, its texts (menu_cells has its buttons). Top half: the link's state and the three steps to the
- * camera, each ticked once done and the one with the link's problem in orange. Bottom half: the live view.
+ * REMOTE tab, its texts (menu_cells has its buttons). Top half: the link's state, what the camera needs first, and
+ * the two steps on the Tab5, each ticked once done and the one with the link's problem in orange. Bottom half: the
+ * live view.
  */
 static void draw_remote_tab(const ui_model_t *m)
 {
@@ -2721,28 +2862,33 @@ static void draw_remote_tab(const ui_model_t *m)
     gfx_text(&font_29s, MENU_X0, RT_STATUS_Y + RT_BTN_H / 2 + font_29s.cap_h / 2, t,
              on ? C_GREEN : problem ? C_ORANGE : C_WHITE, 255);
 
-    /* Done: all with the camera; the camera and its network once the Tab5 is on it */
-    const int done = on ? RT_STEPS
-                     : m->cam.link == CAM_LINK_CONNECTING || (problem && m->cam.step == CAM_STEP_LOGIN) ? 2 : 0;
+    /* The prerequisite, set on the camera: no number and no tick, orange when the camera's API is not found */
+    const bool camera = problem && m->cam.step == CAM_STEP_CAMERA;
+    const int tw = gfx_text(&font_23s, MENU_X0, RT_STEP_Y + 24, "Prerequisite", camera ? C_ORANGE : C_WHITE, 255);
+    gfx_text(&font_20s, MENU_X0 + tw + 14, RT_STEP_Y + 24, "Camera Control API on the camera", C_LABEL, 255);
+    gfx_text(&font_17b, MENU_X0, RT_STEP_Y + 50,
+             "Camera Control API > Connect > Add with wizard: access point mode, Easy connection", C_GREY, 255);
+
+    /* Then the steps on the Tab5, a row each under it. Done: the network once the Tab5 is on it, both with the
+       camera */
+    const int done = on ? 2 : m->cam.link == CAM_LINK_CONNECTING || (problem && m->cam.step == CAM_STEP_LOGIN) ? 1 : 0;
     /* Each step: its title with what is set beside it, under them what to do */
-    static const char *const titles[RT_STEPS] = {"Camera", "Wi-Fi network", "API login"};
-    static const char *const todo[RT_STEPS] = {
-        "Camera Control API > Connect > Add with wizard: access point mode, Easy connection",
+    static const char *const titles[2] = {"Wi-Fi network", "API login"};
+    static const char *const todo[2] = {
         "Choose the camera's network, type its password",
         "The user name and password of the camera's Edit account",
     };
-    const char *const values[RT_STEPS] = {
-        on && m->cam.name[0] ? m->cam.name : "",
+    const char *const values[2] = {
         m->net_ssid[0] ? m->net_ssid : "not chosen yet",
         m->api_user[0] ? m->api_user : "none (user authentication off)",
     };
-    for (int i = 0; i < RT_STEPS; i++) {
-        const int y = RT_STEP_Y + i * RT_STEP_DY, x = MENU_X0 + 60;
-        const bool here = problem && m->cam.step == i + 1;
+    for (int i = 0; i < 2; i++) {
+        const int y = RT_STEP_Y + (i + 1) * RT_STEP_DY, x = MENU_X0 + 60;
+        const bool here = problem && m->cam.step == CAM_STEP_NETWORK + i;
         step_badge(MENU_X0 + 20, y + RT_BTN_H / 2, i + 1, i < done, here);
-        const int tw = gfx_text(&font_23s, x, y + 24, titles[i], here ? C_ORANGE : C_WHITE, 255);
-        const bool unset = (i == 1 && !m->net_ssid[0]) || (i == 2 && !m->api_user[0]);
-        gfx_text(&font_20s, x + tw + 14, y + 24, values[i], unset ? C_GREY : C_LABEL, 255);
+        const int w = gfx_text(&font_23s, x, y + 24, titles[i], here ? C_ORANGE : C_WHITE, 255);
+        const bool unset = (i == 0 && !m->net_ssid[0]) || (i == 1 && !m->api_user[0]);
+        gfx_text(&font_20s, x + w + 14, y + 24, values[i], unset ? C_GREY : C_LABEL, 255);
         gfx_text(&font_17b, x, y + 50, todo[i], C_GREY, 255);
     }
 
@@ -2772,7 +2918,7 @@ static void draw_menu_page(const ui_model_t *m)
 {
     static const char *tabs[MENU_TABS] = {"RECORD", "REMOTE"};
     title_bar(m, NULL);
-    draw_tabs(tabs, MENU_TABS, MENU_TAB_W, 30, m->menu_tab);
+    draw_tabs(tabs, MENU_TABS, MENU_TAB_W, 30, m->menu_tab, m->down == HIT_MENU_TAB ? m->down_index : -1);
 
     const cam_state_t *c = &m->cam;
     const cam_rec_t *r = &c->rec;
@@ -2782,6 +2928,7 @@ static void draw_menu_page(const ui_model_t *m)
     const int n = menu_cells(m, cells);
     for (int i = 0; i < n; i++) {
         const menu_cell_t *e = &cells[i];
+        const bool down = is_down(m, HIT_MENU_ITEM, e->item);
         bool sel = false;
         char text[32] = "";
         const char *sub = NULL;
@@ -2804,7 +2951,7 @@ static void draw_menu_page(const ui_model_t *m)
             sel = on && r->style == e->item - MI_STYLE;
             fmt_picture_style(r->styles[e->item - MI_STYLE], text, sizeof(text));
         } else if (e->item == MI_SHARP_DEC || e->item == MI_SHARP_INC) {
-            menu_step(e, e->item == MI_SHARP_INC, on && sharpness >= 0);
+            menu_step(e, e->item == MI_SHARP_INC, on && sharpness >= 0, down);
             continue;
         } else if (e->item >= MI_SWITCH && e->item < MI_SWITCH + CAM_SW_COUNT) {
             static const char *const names[CAM_SW_COUNT] = {"HDR PQ", "High Frame Rate", "Movie Crop", "Sound Recording"};
@@ -2818,7 +2965,10 @@ static void draw_menu_page(const ui_model_t *m)
             strcpy(text, "Camera login");
         } else if (e->item == MI_FORGET) {
             /* Red as the presets' CLEAR */
-            gfx_rrect_stroke(e->x, e->y, e->w, e->h, 8, 2, C_RED, 255);
+            if (down) {
+                gfx_rrect(e->x, e->y, e->w, e->h, 8, C_DOWN, 255);
+            }
+            gfx_rrect_stroke(e->x, e->y, e->w, e->h, 8, 2, down ? C_DOWN_LINE : C_RED, 255);
             gfx_text_at(&font_23s, e->x + e->w / 2, e->y + e->h / 2 + font_23s.cap_h / 2, GFX_CENTER, "Reconnect",
                         C_WHITE, 255);
             continue;
@@ -2829,7 +2979,7 @@ static void draw_menu_page(const ui_model_t *m)
             strcpy(text, k == 0 ? "HDMI (USB)" : (k == 2 ? "Wi-Fi" : "Off"));
             sub = k == 2 ? "Recommended" : NULL;
         }
-        menu_cell(e->x, e->y, e->w, e->h, text, sub, sel, enabled);
+        menu_cell(e->x, e->y, e->w, e->h, text, sub, sel, enabled, down);
     }
 
     char t[48];
@@ -2850,7 +3000,7 @@ static void draw_menu_page(const ui_model_t *m)
         if (on && sharpness >= 0) {
             snprintf(t, sizeof(t), "%d", sharpness);
         }
-        menu_cell(MENU_X0 + 86, 300, 250, 80, t, NULL, false, on && sharpness >= 0);
+        menu_cell(MENU_X0 + 86, 300, 250, 80, t, NULL, false, on && sharpness >= 0, false);
         if (on && sharpness >= 0) {
             gfx_text(&font_17b, MENU_X0 + 440, 346, "of the picture style in use", C_GREY, 255);
         }
@@ -2864,7 +3014,7 @@ static void draw_menu_page(const ui_model_t *m)
 
     back_button(m);
     if (ui_page_count(m) > 1) {
-        pager(W / 2, m->menu_page, ui_page_count(m));
+        pager(m, W / 2, m->menu_page, ui_page_count(m));
     }
     status_bar(m);
 }
@@ -2952,6 +3102,28 @@ static void lock_icon(int x, int y, uint32_t col)
     gfx_rrect(x, y - 14, 18, 14, 3, col, 255);
 }
 
+/* SEARCH AGAIN or READ AGAIN, top right: grey while it can't be used, down while pressed */
+static void scan_button(const char *label, bool idle, bool down)
+{
+    if (down) {
+        gfx_rrect(NET_SCAN_X, NET_SCAN_Y, NET_SCAN_W, NET_SCAN_H, 8, C_DOWN, 255);
+    }
+    gfx_rrect_stroke(NET_SCAN_X, NET_SCAN_Y, NET_SCAN_W, NET_SCAN_H, 8, 2,
+                     down ? C_DOWN_LINE : idle ? C_GREY : C_DARK_GREY, 255);
+    gfx_text_at(&font_20s, NET_SCAN_X + NET_SCAN_W / 2, NET_SCAN_Y + NET_SCAN_H / 2 + 7, GFX_CENTER, label,
+                idle || down ? C_WHITE : C_GREY, 255);
+}
+
+/* A row of the Wi-Fi or clips list from y, h high: orange when it is the one in use, down while pressed */
+static void list_row(int y, int h, bool used, bool down)
+{
+    if (down) {
+        gfx_rrect(MENU_X0, y, NET_ROW_W, h, 8, C_DOWN, 255);
+    }
+    gfx_rrect_stroke(MENU_X0, y, NET_ROW_W, h, 8, used && !down ? 3 : 2,
+                     down ? C_DOWN_LINE : used ? C_ORANGE : C_GREY, 255);
+}
+
 static void draw_wifi_page(const ui_model_t *m)
 {
     title_bar(m, "CAMERA WI-FI");
@@ -2959,9 +3131,7 @@ static void draw_wifi_page(const ui_model_t *m)
                        : m->net_n ? "Tap the camera's network to join it"
                        : "No networks found: is the camera's Wi-Fi on?";
     gfx_text(&font_23s, MENU_X0, NET_SCAN_Y + NET_SCAN_H / 2 + 8, line, C_LABEL, 255);
-    gfx_rrect_stroke(NET_SCAN_X, NET_SCAN_Y, NET_SCAN_W, NET_SCAN_H, 8, 2, m->net_scanning ? C_DARK_GREY : C_GREY, 255);
-    gfx_text_at(&font_20s, NET_SCAN_X + NET_SCAN_W / 2, NET_SCAN_Y + NET_SCAN_H / 2 + 7, GFX_CENTER, "SEARCH AGAIN",
-                m->net_scanning ? C_GREY : C_WHITE, 255);
+    scan_button("SEARCH AGAIN", !m->net_scanning, is_down(m, HIT_WIFI_SCAN, 0));
 
     /* The networks, the one in use orange: name, CAMERA for a camera's, a lock if it asks a password, signal */
     gfx_clip(0, NET_LIST_Y, W, NET_LIST_H);
@@ -2971,18 +3141,19 @@ static void draw_wifi_page(const ui_model_t *m)
             continue;
         }
         const cam_net_t *n = &m->nets[i];
-        const bool used = strcmp(n->ssid, m->net_ssid) == 0;
-        gfx_rrect_stroke(MENU_X0, y, NET_ROW_W, h, 8, used ? 3 : 2, used ? C_ORANGE : C_GREY, 255);
+        const bool used = strcmp(n->ssid, m->net_ssid) == 0, down = is_down(m, HIT_WIFI_LIST, i);
+        list_row(y, h, used, down);
         const int base = y + h / 2 + font_26s.cap_h / 2;
-        const int x = MENU_X0 + 24 + gfx_text(&font_26s, MENU_X0 + 24, base, n->ssid, used ? C_ORANGE : C_WHITE, 255);
+        const int x = MENU_X0 + 24 + gfx_text(&font_26s, MENU_X0 + 24, base, n->ssid,
+                                               used && !down ? C_ORANGE : C_WHITE, 255);
         if (n->camera) {
-            gfx_text(&font_15b, x + 18, base, "CAMERA", C_CYAN, 255);
+            gfx_text(&font_15b, x + 18, base, "CAMERA", down ? C_WHITE : C_CYAN, 255);
         }
         if (used) {
-            gfx_text_at(&font_15b, MENU_X0 + NET_ROW_W - 120, base, GFX_RIGHT, "IN USE", C_ORANGE, 255);
+            gfx_text_at(&font_15b, MENU_X0 + NET_ROW_W - 120, base, GFX_RIGHT, "IN USE", down ? C_WHITE : C_ORANGE, 255);
         }
         if (n->secured) {
-            lock_icon(MENU_X0 + NET_ROW_W - 100, base, C_LABEL);
+            lock_icon(MENU_X0 + NET_ROW_W - 100, base, down ? C_WHITE : C_LABEL);
         }
         signal_bars(MENU_X0 + NET_ROW_W - 62, base, n->rssi);
     }
@@ -3013,10 +3184,7 @@ static void draw_clips_page(const ui_model_t *m)
                        : m->clip_n ? "Tap a clip to see its thumbnail"
                        : "No clips on the camera's cards";
     gfx_text(&font_23s, MENU_X0, NET_SCAN_Y + NET_SCAN_H / 2 + 8, line, C_LABEL, 255);
-    const bool idle = connected(m) && !m->clip_listing;
-    gfx_rrect_stroke(NET_SCAN_X, NET_SCAN_Y, NET_SCAN_W, NET_SCAN_H, 8, 2, idle ? C_GREY : C_DARK_GREY, 255);
-    gfx_text_at(&font_20s, NET_SCAN_X + NET_SCAN_W / 2, NET_SCAN_Y + NET_SCAN_H / 2 + 7, GFX_CENTER, "READ AGAIN",
-                idle ? C_WHITE : C_GREY, 255);
+    scan_button("READ AGAIN", connected(m) && !m->clip_listing, is_down(m, HIT_CLIP_REFRESH, 0));
 
     /* The clips, the one shown orange: name, when it was recorded, the card */
     gfx_clip(0, NET_LIST_Y, W, NET_LIST_H);
@@ -3026,12 +3194,13 @@ static void draw_clips_page(const ui_model_t *m)
             continue;
         }
         const cam_clip_t *c = &m->clips[i];
-        const bool shown = i == m->clip_shown;
-        gfx_rrect_stroke(MENU_X0, y, NET_ROW_W, h, 8, shown ? 3 : 2, shown ? C_ORANGE : C_GREY, 255);
+        const bool shown = i == m->clip_shown, down = is_down(m, HIT_CLIP_LIST, i);
+        list_row(y, h, shown, down);
         const int base = y + h / 2 + font_26s.cap_h / 2;
-        gfx_text(&font_26s, MENU_X0 + 24, base, c->name, shown ? C_ORANGE : C_WHITE, 255);
-        gfx_text(&font_23s, MENU_X0 + 260, base, c->when, C_LABEL, 255);
-        gfx_text_at(&font_15b, MENU_X0 + NET_ROW_W - 24, base, GFX_RIGHT, c->card == 1 ? "CFxpress" : "SD", C_LABEL, 255);
+        const uint32_t label = down ? C_WHITE : C_LABEL;
+        gfx_text(&font_26s, MENU_X0 + 24, base, c->name, shown && !down ? C_ORANGE : C_WHITE, 255);
+        gfx_text(&font_23s, MENU_X0 + 260, base, c->when, label, 255);
+        gfx_text_at(&font_15b, MENU_X0 + NET_ROW_W - 24, base, GFX_RIGHT, c->card == 1 ? "CFxpress" : "SD", label, 255);
     }
     gfx_clip_reset();
     const int max = ui_clip_scroll_max(m);
@@ -3044,21 +3213,10 @@ static void draw_clips_page(const ui_model_t *m)
 }
 
 /* Keyboard page: what is being typed in the title, the text field with cursor and length, the keys */
-static void draw_keyboard_page(const ui_model_t *m)
+/* The text field, cursor at the end; while a preset name is empty the default name shows in grey */
+static void draw_kb_field(const ui_model_t *m)
 {
     char t[64];
-    if (m->kb_slot >= 0) {
-        snprintf(t, sizeof(t), "RENAME PRESET %d", m->kb_slot + 1);
-    } else if (m->kb_slot == UI_KB_API_USER) {
-        snprintf(t, sizeof(t), "CAMERA LOGIN: USER NAME");
-    } else if (m->kb_slot == UI_KB_API_PASS) {
-        snprintf(t, sizeof(t), "PASSWORD FOR %s", m->kb_user);
-    } else {
-        snprintf(t, sizeof(t), "PASSWORD FOR %s", m->nets[m->net_pick].ssid);
-    }
-    title_bar(m, t);
-
-    /* Text field, cursor at the end; while a preset name is empty the default name shows in grey */
     gfx_rrect_stroke(KB_X, KB_FIELD_Y, KB_W, KB_FIELD_H, 8, 2, C_GREY, 255);
     const int base = KB_FIELD_Y + KB_FIELD_H / 2 + font_32s.cap_h / 2, tx = KB_X + 24;
     const gfx_font_t *f = gfx_text_width(&font_32s, m->kb_text) <= KB_W - 150 ? &font_32s : &font_20s;
@@ -3072,40 +3230,114 @@ static void draw_keyboard_page(const ui_model_t *m)
     gfx_fill(tx + tw + 2, base - font_32s.cap_h - 6, 3, font_32s.cap_h + 14, C_WHITE, 255);
     snprintf(t, sizeof(t), "%d/%d", m->kb_len, m->kb_max);
     gfx_text_at(&font_15b, KB_X + KB_W - 20, base - 4, GFX_RIGHT, t, C_GREY, 255);
+}
 
+/* The keys whose labels follow SHIFT: the letters, and SHIFT itself */
+static bool kb_shifted(int code)
+{
+    return (code >= 'a' && code <= 'z') || code == UI_KB_SHIFT;
+}
+
+/* One key; the one under the finger in grey */
+static void draw_kb_key(const ui_model_t *m, const kb_key_t *k)
+{
+    uint32_t fill = 0, outline = C_GREY;
+    const gfx_font_t *f = &font_20s;
+    char label[8];
+    switch (k->code) {
+    case UI_KB_SHIFT:
+        strcpy(label, m->kb_shift == 2 ? "CAPS" : "SHIFT");
+        if (m->kb_shift) {
+            fill = outline = C_CONNECT;
+        }
+        break;
+    case UI_KB_DEL:    strcpy(label, "DEL"); break;
+    case UI_KB_CANCEL: strcpy(label, "CANCEL"); break;
+    case UI_KB_SAVE:   strcpy(label, "SAVE"); fill = outline = C_CONNECT; break;
+    case ' ':          strcpy(label, "SPACE"); break;
+    default:
+        f = &font_32s;
+        label[0] = (char)(m->kb_shift && k->code >= 'a' && k->code <= 'z' ? k->code - 'a' + 'A' : k->code);
+        label[1] = 0;
+        break;
+    }
+    if (m->kb_down == k->code) {
+        fill = C_GREY;
+        outline = C_WHITE;
+    }
+    gfx_rrect(k->x, k->y, k->w, k->h, 8, fill, 255);
+    if (outline != fill) {
+        gfx_rrect_stroke(k->x, k->y, k->w, k->h, 8, 2, outline, 255);
+    }
+    gfx_text_at(f, k->x + k->w / 2, k->y + k->h / 2 + f->cap_h / 2, GFX_CENTER, label, C_WHITE, 255);
+}
+
+/* Keys again over what they showed (the page's black), all (code 0), those that follow SHIFT (-1) or one */
+static void redraw_kb_keys(const ui_model_t *m, int code)
+{
+    tiles_stale();
+    if (m->page != PAGE_KEYBOARD) {
+        return;
+    }
+    gfx_clip_reset();
     kb_key_t keys[48];
     const int n = kb_keys(keys);
     for (int i = 0; i < n; i++) {
         const kb_key_t *k = &keys[i];
-        uint32_t fill = 0, outline = C_GREY;
-        f = &font_20s;
-        char label[8];
-        switch (k->code) {
-        case UI_KB_SHIFT:
-            strcpy(label, m->kb_shift == 2 ? "CAPS" : "SHIFT");
-            if (m->kb_shift) {
-                fill = outline = C_CONNECT;
-            }
-            break;
-        case UI_KB_DEL:    strcpy(label, "DEL"); break;
-        case UI_KB_CANCEL: strcpy(label, "CANCEL"); break;
-        case UI_KB_SAVE:   strcpy(label, "SAVE"); fill = outline = C_CONNECT; break;
-        case ' ':          strcpy(label, "SPACE"); break;
-        default:
-            f = &font_32s;
-            label[0] = (char)(m->kb_shift && k->code >= 'a' && k->code <= 'z' ? k->code - 'a' + 'A' : k->code);
-            label[1] = 0;
-            break;
+        if (code == 0 || k->code == code || (code == -1 && kb_shifted(k->code))) {
+            /* The keys are KB_GAP apart: the margin for the outline's anti-aliasing stays off the neighbours */
+            gfx_set(k->x - 2, k->y - 2, k->w + 4, k->h + 4, 0, 255);
+            draw_kb_key(m, k);
         }
-        gfx_rrect(k->x, k->y, k->w, k->h, 8, fill, 255);
-        if (outline != fill) {
-            gfx_rrect_stroke(k->x, k->y, k->w, k->h, 8, 2, outline, 255);
-        }
-        gfx_text_at(f, k->x + k->w / 2, k->y + k->h / 2 + f->cap_h / 2, GFX_CENTER, label, C_WHITE, 255);
     }
 }
 
-void ui_draw_all(const ui_model_t *m)
+void ui_draw_kb_field(const ui_model_t *m)
+{
+    tiles_stale();
+    if (m->page != PAGE_KEYBOARD) {
+        return;
+    }
+    gfx_clip_reset();
+    gfx_set(KB_X - 4, KB_FIELD_Y - 4, KB_W + 8, KB_FIELD_H + 8, 0, 255);
+    draw_kb_field(m);
+}
+
+void ui_draw_kb_letters(const ui_model_t *m)
+{
+    redraw_kb_keys(m, -1);
+}
+
+void ui_draw_kb_key(const ui_model_t *m, int code)
+{
+    if (code > 0) {
+        redraw_kb_keys(m, code);
+    }
+}
+
+static void draw_keyboard_page(const ui_model_t *m)
+{
+    char t[64];
+    if (m->kb_slot >= 0) {
+        snprintf(t, sizeof(t), "RENAME PRESET %d", m->kb_slot + 1);
+    } else if (m->kb_slot == UI_KB_API_USER) {
+        snprintf(t, sizeof(t), "CAMERA LOGIN: USER NAME");
+    } else if (m->kb_slot == UI_KB_API_PASS) {
+        snprintf(t, sizeof(t), "PASSWORD FOR %s", m->kb_user);
+    } else {
+        snprintf(t, sizeof(t), "PASSWORD FOR %s", m->nets[m->net_pick].ssid);
+    }
+    title_bar(m, t);
+    draw_kb_field(m);
+    kb_key_t keys[48];
+    const int n = kb_keys(keys);
+    for (int i = 0; i < n; i++) {
+        draw_kb_key(m, &keys[i]);
+    }
+}
+
+/* The whole screen for m, within the region */
+static void draw_screen(const ui_model_t *m)
 {
     gfx_clip_reset();
     /* The pages do not scale: their switches (toggle_pill) at the live layout's size */
@@ -3128,6 +3360,167 @@ void ui_draw_all(const ui_model_t *m)
     ui_draw_top(m);
     ui_draw_status(m);
     ui_draw_bottom(m);
+}
+
+void ui_draw_all(const ui_model_t *m)
+{
+    gfx_hash_start(true);
+    draw_screen(m);
+    gfx_hash_stop(s_tiles);
+    s_tiles_valid = true;
+}
+
+void ui_draw_region(const ui_model_t *m, int x, int y, int w, int h)
+{
+    tiles_stale();
+    gfx_region(x, y, w, h);
+    draw_screen(m);
+    gfx_region_reset();
+}
+
+#define CHANGED_RECTS   48
+#define TRACE_CHANGED   1               /* logs what ui_draw_changed() finds (temporary) */
+
+void ui_draw_changed(const ui_model_t *m)
+{
+    if (!s_tiles_valid) {
+        ui_draw_all(m);
+        return;
+    }
+    /* What the screen would be, as fingerprints only: the tiles that differ are drawn again. Static: only the UI
+       task draws, and its stack has no room for them */
+    static uint64_t now[GFX_TILES];
+    gfx_hash_start(false);
+    draw_screen(m);
+    gfx_hash_stop(now);
+    s_tiles_valid = true;               /* the main screen's parts mark them stale, but nothing was drawn */
+    int changed = 0;
+    for (int i = 0; i < GFX_TILES; i++) {
+        changed += now[i] != s_tiles[i];
+    }
+    if (changed == 0) {
+        return;
+    }
+    if (changed > GFX_TILES * 2 / 3) {
+#if TRACE_CHANGED
+        ESP_LOGI("ui_draw", "Changed: %d tiles, drawn whole", changed);
+#endif
+        ui_draw_all(m);
+        return;
+    }
+    /* Rectangles: each row's runs of changed tiles, a run carried down while the next row has the same */
+    struct { int c0, c1, r0, r1; } rects[CHANGED_RECTS];
+    int n = 0;
+    for (int r = 0; r < GFX_TILE_ROWS; r++) {
+        for (int c = 0; c < GFX_TILE_COLS;) {
+            if (now[r * GFX_TILE_COLS + c] == s_tiles[r * GFX_TILE_COLS + c]) {
+                c++;
+                continue;
+            }
+            const int c0 = c;
+            while (c < GFX_TILE_COLS && now[r * GFX_TILE_COLS + c] != s_tiles[r * GFX_TILE_COLS + c]) {
+                c++;
+            }
+            int i = 0;
+            while (i < n && !(rects[i].r1 == r && rects[i].c0 == c0 && rects[i].c1 == c)) {
+                i++;
+            }
+            if (i < n) {
+                rects[i].r1 = r + 1;
+            } else if (n < CHANGED_RECTS) {
+                rects[n++] = (typeof(rects[0])){c0, c, r, r + 1};
+            } else {
+#if TRACE_CHANGED
+                ESP_LOGI("ui_draw", "Changed: %d tiles, too many pieces: drawn whole", changed);
+#endif
+                ui_draw_all(m);
+                return;
+            }
+        }
+    }
+#if TRACE_CHANGED
+    ESP_LOGI("ui_draw", "Changed: %d tiles in %d rectangles", changed, n);
+#endif
+    for (int i = 0; i < n; i++) {
+        gfx_region(rects[i].c0 * GFX_TILE_W, rects[i].r0 * GFX_TILE_H, (rects[i].c1 - rects[i].c0) * GFX_TILE_W,
+                   (rects[i].r1 - rects[i].r0) * GFX_TILE_H);
+        draw_screen(m);
+    }
+    gfx_region_reset();
+    memcpy(s_tiles, now, sizeof(s_tiles));
+    s_tiles_valid = true;
+}
+
+void ui_draw_control(const ui_model_t *m, int kind, int index)
+{
+    use_layout(m);
+    if (kind == HIT_PLAYBACK && m->popup == POP_PLAYBACK && m->page == PAGE_NONE &&
+        (index == PB_LIVE || index == PB_PREV || index == PB_NEXT || index == PB_LIST)) {
+        int x, y, w, h;
+        pb_button_rect(index, &x, &y, &w, &h);
+        ui_draw_region(m, x - 3, y - 3, w + 6, h + 6);
+    }
+}
+
+void ui_draw_guides_changed(const ui_model_t *m, const ui_settings_t *before)
+{
+    tiles_stale();
+    /* The areas of the guides before and now; one in both, drawn the same, is left as it is */
+    guide_area_t was[GUIDE_AREAS_MAX], now[GUIDE_AREAS_MAX];
+    s_area_max = GUIDE_AREAS_MAX;
+    s_areas = was;
+    s_area_n = 0;
+    guides(m, before);
+    const int n_was = s_area_n;
+    s_areas = now;
+    s_area_n = 0;
+    guides(m, &m->set);
+    const int n_now = s_area_n;
+    s_areas = NULL;
+    if (n_was > GUIDE_AREAS_MAX || n_now > GUIDE_AREAS_MAX) {
+        ui_draw_all(m);
+        return;
+    }
+    bool same_was[GUIDE_AREAS_MAX] = {false}, same_now[GUIDE_AREAS_MAX] = {false};
+    for (int i = 0; i < n_was; i++) {
+        for (int j = 0; j < n_now; j++) {
+            const guide_area_t *p = &was[i], *q = &now[j];
+            if (!same_now[j] && p->x == q->x && p->y == q->y && p->w == q->w && p->h == q->h && p->rgb == q->rgb &&
+                p->a == q->a) {
+                same_was[i] = same_now[j] = true;
+                break;
+            }
+        }
+    }
+    /* With a pixel around each, for the edges' anti-aliasing */
+    for (int i = 0; i < n_was; i++) {
+        if (!same_was[i]) {
+            ui_draw_region(m, was[i].x - 1, was[i].y - 1, was[i].w + 2, was[i].h + 2);
+        }
+    }
+    for (int i = 0; i < n_now; i++) {
+        if (!same_now[i]) {
+            ui_draw_region(m, now[i].x - 1, now[i].y - 1, now[i].w + 2, now[i].h + 2);
+        }
+    }
+    /* The on/off buttons that changed, with a little around each for the outline's anti-aliasing */
+    use_layout(m);
+    if (m->page == PAGE_NONE && !m->set.simple_view) {
+        for (int i = 0; i < MON_COUNT; i++) {
+            if (mon_state(before, i) != mon_state(&m->set, i)) {
+                int x, w;
+                mon_button_pos(i, &x, &w);
+                ui_draw_region(m, x - 2, MON_Y - 2, w + 4, MON_H + 4);
+            }
+        }
+    }
+}
+
+void ui_draw_list(const ui_model_t *m)
+{
+    if (m->page == PAGE_WIFI || m->page == PAGE_CLIPS) {
+        ui_draw_region(m, 0, NET_LIST_Y, W, NET_LIST_H);
+    }
 }
 
 /* ---- Hit testing ---- */
@@ -3183,8 +3576,7 @@ ui_hit_t ui_hit_test(const ui_model_t *m, int x, int y)
             pin_key_pos(k, &kx, &ky);
             if (in(x, y, kx - 6, ky - 6, PIN_KEY_W + 12, PIN_KEY_H + 12)) {
                 h.kind = HIT_PIN_KEY;
-                /* Keys 1..9, DEL, 0 and OK as the digits 1..9, 10 (delete), 0 and 11 (OK) */
-                h.index = k == 9 ? 10 : k == 10 ? 0 : k == 11 ? 11 : k + 1;
+                h.index = pin_key_index(k);
                 return h;
             }
         }

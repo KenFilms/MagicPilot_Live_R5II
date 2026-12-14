@@ -32,9 +32,25 @@ typedef enum {
     GFX_RIGHT,
 } gfx_align_t;
 
-/* Restrict drawing to a rectangle; gfx_clip_reset() restores the whole canvas */
+/* Fingerprints of what is drawn: between gfx_hash_start() and gfx_hash_stop() every primitive adds its kind, its
+   parameters and its clipped box to the fingerprint of each tile it reaches, in drawing order. Two drawings with the
+   same fingerprint in a tile leave the same pixels there (if each starts by covering the tile). draw false: only
+   fingerprints, nothing drawn */
+#define GFX_TILE_W      64
+#define GFX_TILE_H      36
+#define GFX_TILE_COLS   20
+#define GFX_TILE_ROWS   20
+#define GFX_TILES       (GFX_TILE_COLS * GFX_TILE_ROWS)
+void gfx_hash_start(bool draw);
+void gfx_hash_stop(uint64_t *tiles);
+
+/* Restrict drawing to a rectangle (within the region); gfx_clip_reset() restores the whole region */
 void gfx_clip(int x, int y, int w, int h);
 void gfx_clip_reset(void);
+/* Limits all drawing to a rectangle, clips included: drawing a whole screen into it redraws only that part.
+   gfx_region_reset() gives the whole canvas back */
+void gfx_region(int x, int y, int w, int h);
+void gfx_region_reset(void);
 
 /* Make an area transparent; then the clear hook draws what lies under the controls back in */
 void gfx_clear(int x, int y, int w, int h);

@@ -69,6 +69,7 @@ static const char *TAG = "hdmi";
 
 #define VIDEO_TIMEOUT_US    300000                  /* no frame for this long: show the still screen */
 #define WIFI_TIMEOUT_US     2000000                 /* the same for the camera's live view over Wi-Fi (fewer fps) */
+#define TRACE_BLANK         1                       /* logs how long the still screen takes behind a page */
 
 #if CONFIG_HDMI_ROTATION_270
 #define PPA_ROTATION        PPA_SRM_ROTATION_ANGLE_270
@@ -125,6 +126,7 @@ typedef struct {
     void *fb;
     layout_t l;
     bool composite;                 /* composite the overlay into the bands (1:1 RGB565 layouts) */
+    uint8_t tools;                  /* the Tab5's false colour and peaking, drawn into the bands (RGB565) */
 } band_job_t;
 
 /* ------------------------------------------------------------------------- */
@@ -145,7 +147,8 @@ static layout_t s_layout;                   /* the layout frames are rendered wi
 
 /* Accumulated per-stage time (us) for the periodic statistics */
 static int64_t s_t_decode, s_t_wait, s_t_srm, s_t_present, s_t_pace, s_t_render;
-static int64_t s_t_tools;                   /* the Tab5's zebra, false colour and peaking on decoded frames */
+static int64_t s_t_tools;                   /* the Tab5's false colour and peaking on decoded frames ... */
+static volatile int64_t s_t_band_tools;     /* ... or in the bands, by the blit task */
 static volatile int64_t s_t_overlay;        /* overlay compositing (bands and fallback) */
 static volatile int64_t s_t_overlay_wait;   /* of which waiting for the overlay lock */
 static volatile int64_t s_t_gdma_wait, s_t_ppa_submit, s_t_ppa_wait;  /* band pipeline breakdown */
@@ -193,6 +196,17 @@ static struct {
     size_t row_bytes;
     uint32_t y0, h;
 } s_ov_part;
+
+/* Core 1 for the tools (false colour, peaking) in a band, while the blit task waits: core 0 keeps the Wi-Fi link */
+static TaskHandle_t s_vt_helper;
+static SemaphoreHandle_t s_vt_done;
+static struct {
+    uint16_t *top;                  /* the band's first row, from the shown part's left edge */
+    uint32_t h;                     /* its rows */
+    uint32_t stride;                /* pixels from one row to the next */
+    int next_b;                     /* the buffer the next band comes into, -1 after the last band */
+    uint32_t crop_x;
+} s_vt_part;
 
 static QueueHandle_t s_frame_q;             /* frame_t */
 static QueueHandle_t s_app_evt_q;           /* app_evt_t */
@@ -378,6 +392,9 @@ static void render_finish(void);
 
 static void render_blank(void)
 {
+#if TRACE_BLANK
+    const int64_t t_begin = esp_timer_get_time();
+#endif
     render_finish();
     present_ready_buffer(false);
     wait_back_buffer_free();
@@ -402,6 +419,11 @@ static void render_blank(void)
     s_fb_layout_id[s_back_fb] = 0;
     mark_back_buffer_ready();
     present_ready_buffer(false);
+#if TRACE_BLANK
+    if (ui_fullscreen()) {
+        ESP_LOGI(TAG, "Still screen in %d ms", (int)((esp_timer_get_time() - t_begin) / 1000));
+    }
+#endif
 }
 
 /* ------------------------------------------------------------------------- */
@@ -700,6 +722,29 @@ static void band_overlay(uint8_t *band, size_t row_bytes, uint32_t y0, uint32_t 
     overlay_unlock();
 }
 
+/* The tools in the band s_vt_part: its last row once the next band is in, for peaking's row under it */
+static void band_tools(void)
+{
+    uint16_t *last = s_vt_part.top + (size_t)(s_vt_part.h - 1) * s_vt_part.stride;
+    vtools_rows(s_vt_part.top, (int)s_vt_part.h - 1, (int)s_vt_part.stride, last);
+    const uint16_t *after = NULL;
+    if (s_vt_part.next_b >= 0) {
+        band_wait(s_vt_part.next_b);
+        after = (const uint16_t *)s_band_buf[s_vt_part.next_b] + s_vt_part.crop_x;
+    }
+    vtools_rows(last, 1, (int)s_vt_part.stride, after);
+}
+
+/* Runs on core 1 while the blit task waits */
+static void tools_helper_task(void *arg)
+{
+    while (true) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        band_tools();
+        xSemaphoreGive(s_vt_done);
+    }
+}
+
 /* PPA interrupt: a band rotation is done, so the PPA can take the next band */
 static bool on_band_ppa_done(ppa_client_handle_t client, ppa_event_data_t *event_data, void *user_data)
 {
@@ -719,6 +764,9 @@ static esp_err_t render_bands(const band_job_t *job, uint32_t rows)
     const uint32_t s16 = l->scale_y16;      /* a band's rows * s16 / 16 are whole columns (pick_band_rows) */
     const uint32_t n = (l->crop_h + rows - 1) / rows;
     bool ppa_busy = false;
+    if (job->tools) {
+        vtools_begin((int)l->crop_w, job->tools);
+    }
 
     esp_err_t err = band_fetch(job, 0, l->crop_y, rows < l->crop_h ? rows : l->crop_h);
     for (uint32_t k = 0; k < n && err == ESP_OK; k++) {
@@ -736,7 +784,23 @@ static esp_err_t render_bands(const band_job_t *job, uint32_t rows)
                 break;
             }
         }
-        /* The CPU works on band k while the PPA rotates band k - 1 and the GDMA fetches band k + 1 */
+        /* The CPU works on band k while the PPA rotates band k - 1 and the GDMA fetches band k + 1: the tools
+           (the band's last row once band k + 1 is in, for peaking's row under it), then the overlay */
+        if (job->tools) {
+            const int64_t t0 = esp_timer_get_time();
+            s_vt_part.top = (uint16_t *)s_band_buf[b] + l->crop_x;
+            s_vt_part.h = h;
+            s_vt_part.stride = l->pic_w;
+            s_vt_part.next_b = k + 1 < n ? (int)((k + 1) % BAND_BUFS) : -1;
+            s_vt_part.crop_x = l->crop_x;
+            if (s_vt_helper) {
+                xTaskNotifyGive(s_vt_helper);
+                xSemaphoreTake(s_vt_done, portMAX_DELAY);
+            } else {
+                band_tools();
+            }
+            s_t_band_tools += esp_timer_get_time() - t0;
+        }
         if (job->composite) {
             const int64_t t0 = esp_timer_get_time();
             band_overlay(s_band_buf[b], (size_t)l->pic_w * 2, y, h);
@@ -810,6 +874,13 @@ static void render_finish(void)
  * refresh slot (so the pacing wait overlaps the new render job). With background = true the call
  * returns while the job runs and render_finish() completes it; `src` must stay valid until then.
  */
+/* A picture at src goes through the band renderer, with the layout l: bands need a GDMA-aligned source (UVC frame
+   buffers may not be) */
+static bool band_render(const layout_t *l, const void *src)
+{
+    return l->band_rows && ((uintptr_t)src % 64) == 0;
+}
+
 static void render_start(const void *src, ppa_srm_color_mode_t src_cm, ppa_color_range_t range, bool background)
 {
     const layout_t *l = &s_layout;
@@ -830,8 +901,7 @@ static void render_start(const void *src, ppa_srm_color_mode_t src_cm, ppa_color
 
     s_render_t0 = esp_timer_get_time();
     s_pending_composited = false;
-    /* Bands need a GDMA-aligned source (UVC frame buffers may not be) */
-    if (l->band_rows && ((uintptr_t)src % 64) == 0) {
+    if (band_render(l, src)) {
         /* The overlay goes into the bands when band rows are view rows: RGB565 shown 1:1 */
         const bool one_to_one = src_cm == PPA_SRM_COLOR_MODE_RGB565 && l->crop_w == VIEW_W && l->crop_h == VIEW_H &&
                                 l->scale_x16 == 16 && l->scale_y16 == 16;
@@ -842,6 +912,7 @@ static void render_start(const void *src, ppa_srm_color_mode_t src_cm, ppa_color
             .fb = fb,
             .l = *l,
             .composite = one_to_one,
+            .tools = src_cm == PPA_SRM_COLOR_MODE_RGB565 ? ui_video_tools() : 0,
         };
         s_pending_composited = one_to_one;
         xQueueSend(s_band_q, &job, portMAX_DELAY);
@@ -1078,11 +1149,12 @@ static void render_task(void *arg)
         frame_return(&frame);
         xSemaphoreGive(s_stream_mutex);
         if (ok && mjpeg) {
-#if VTOOLS_ENABLED
-            /* The Tab5's zebra and false colour, drawn into the decoded picture before it is
-               scaled; written back from the cache for the PPA */
-            const uint8_t tools = ui_video_tools();
+            /* The Tab5's false colour and peaking: into the bands as they pass through SRAM (render_bands),
+               or without band rendering into the decoded picture before it is scaled, written back from the
+               cache for the PPA (slower: PSRAM) */
+            const uint8_t tools = band_render(&s_layout, dec) ? 0 : ui_video_tools();
             if (tools) {
+                render_finish();            /* the band renderer's tools are done: they share their state */
                 const int64_t tt = esp_timer_get_time();
                 const layout_t *b = &s_base_layout;
                 vtools_apply((uint16_t *)dec, (int)b->src_w, (int)b->src_h, (int)b->pic_w, tools);
@@ -1090,7 +1162,6 @@ static void render_task(void *arg)
                                 ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
                 s_t_tools += esp_timer_get_time() - tt;
             }
-#endif
             /* JPEG YCbCr is full range */
             s_pic_gen = overlay_generation();
             render_start(dec, PPA_SRM_COLOR_MODE_RGB565, PPA_COLOR_RANGE_FULL, true);
@@ -1112,7 +1183,7 @@ static void render_task(void *arg)
                      "tools %.1f, render %.1f (overlay %.1f, lock wait %.1f), render wait %.1f, vsync wait %.1f, "
                      "pace wait %.1f, flip %.1f",
                      frames * 1e6 / (double)(now - t_last), s_pace, dropped, bad,
-                     s_t_decode / 1000.0 / n, s_t_tools / 1000.0 / n, s_t_render / 1000.0 / n, s_t_overlay / 1000.0 / n,
+                     s_t_decode / 1000.0 / n, (s_t_tools + s_t_band_tools) / 1000.0 / n, s_t_render / 1000.0 / n, s_t_overlay / 1000.0 / n,
                      s_t_overlay_wait / 1000.0 / n, s_t_srm / 1000.0 / n,
                      s_t_wait / 1000.0 / n, s_t_pace / 1000.0 / n, s_t_present / 1000.0 / n);
             if (frames > 0) {
@@ -1127,7 +1198,7 @@ static void render_task(void *arg)
             s_t_gdma_wait = s_t_ppa_submit = s_t_ppa_wait = 0;
             frames = bad = dropped = 0;
             s_t_decode = s_t_wait = s_t_srm = s_t_present = s_t_pace = s_t_render = s_t_overlay = s_t_overlay_wait = 0;
-            s_t_tools = 0;
+            s_t_tools = s_t_band_tools = 0;
             t_last = now;
         }
     }
@@ -1492,6 +1563,10 @@ static void band_init(void)
     s_ov_done = xSemaphoreCreateBinary();
     assert(s_ov_done);
     ok = xTaskCreatePinnedToCore(overlay_helper_task, "ov_help", 3 * 1024, NULL, 6, &s_ov_helper, 1);
+    assert(ok == pdPASS);
+    s_vt_done = xSemaphoreCreateBinary();
+    assert(s_vt_done);
+    ok = xTaskCreatePinnedToCore(tools_helper_task, "vt_help", 3 * 1024, NULL, 6, &s_vt_helper, 1);
     assert(ok == pdPASS);
     ESP_LOGI(TAG, "Band mode: %d x %u KB internal RAM, %u KB internal free", BAND_BUFS,
              (unsigned)(s_band_buf_size / 1024), (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));

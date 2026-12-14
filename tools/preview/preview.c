@@ -295,17 +295,15 @@ int main(int argc, char **argv)
     m.set.clean_restore = UI_OV_GUIDE | UI_OV_GRID;
     render(&m, dir, "main_clean_feed");
 
-#if VTOOLS_ENABLED
     /* The video tools on the test picture */
     connected_state(&m);
-    m.set.video_tools = UI_VT_ZEBRA;
-    render(&m, dir, "main_zebra");
+    m.set.video_tools = UI_VT_PEAKING;
+    render(&m, dir, "main_peaking");
     m.set.video_tools = UI_VT_FALSE_COLOR;
     render(&m, dir, "main_false_color");
-    m.set.video_tools = UI_VT_FALSE_COLOR | UI_VT_ZEBRA;
+    m.set.video_tools = UI_VT_FALSE_COLOR | UI_VT_PEAKING;
     m.set.guides = true;
     render(&m, dir, "main_all_tools");
-#endif
 
     /* Live view magnified 6x; movies to the CFexpress card with more than an hour left; an SD card only */
     connected_state(&m);
@@ -507,9 +505,7 @@ int main(int argc, char **argv)
     m.set.simple_view = true;
     render(&m, dir, "main_simple");
     m.set.simple_view = false;
-#if VTOOLS_ENABLED
-    m.set.video_tools = UI_VT_ZEBRA | UI_VT_FALSE_COLOR;
-#endif
+    m.set.video_tools = UI_VT_PEAKING | UI_VT_FALSE_COLOR;
     m.set.safe = true;
     m.set.grid = true;
     strcpy(m.toast, "Tap CLEAR again to erase Interview A-Cam");
@@ -566,9 +562,7 @@ int main(int argc, char **argv)
     m.set.live_view = false;
     m.cam.focus = 1300;
     m.set.grid = true;
-#if VTOOLS_ENABLED
-    m.set.video_tools = UI_VT_ZEBRA;
-#endif
+    m.set.video_tools = UI_VT_PEAKING;
     m.preset_active = 1;
     some_presets(&m);
     render(&m, dir, "remote_main");

@@ -6,6 +6,7 @@
  * either because of a touch or because the camera reported something.
  */
 
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stddef.h>
@@ -23,12 +24,15 @@
 #include "bsp/touch.h"
 #include "overlay.h"
 #include "gfx.h"
+#include "fonts.h"
 #include "ui.h"
 #include "ui_draw.h"
 #include "cam.h"
 #include "cam_wifi.h"
 #include "tab5_bat.h"
 #include "sd_presets.h"
+#include "esp_heap_caps.h"      /* the redraw benchmark (TRACE_REDRAW) */
+#include "vtools.h"
 
 static const char *TAG = "ui";
 
@@ -48,6 +52,7 @@ static const char *TAG = "ui";
 #define IRIS_CLOSE_ENOUGH   100         /* fixed16 aperture value, about 1/20 stop */
 #define FOCUS_REDRAW_US     33000       /* the focus slider follows a drag at most ~30 times a second */
 #define LONG_PRESS_US       600000      /* holding GUIDE, GRID or SAFE AREA this long opens its settings (tools panel) */
+#define DOWN_SHOW_US        120000      /* a button shows pressed at least this long, also for a quick tap */
 
 /* Parts of the overlay to redraw */
 #define D_ALL               (1u << 0)
@@ -62,6 +67,22 @@ static const char *TAG = "ui";
 #define D_FOCUS             (1u << 11)
 #define D_REC_TIME          (1u << 12)
 #define D_FORMAT            (1u << 14)
+/* The keyboard page's parts that typing changes: its text field, the keys that follow SHIFT, the keys in
+   s_kb_redraw */
+#define D_KB_FIELD          (1u << 15)
+#define D_KB_LETTERS        (1u << 16)
+#define D_KB_KEY            (1u << 17)
+#define D_KB                (D_KB_FIELD | D_KB_LETTERS | D_KB_KEY)
+/* The main screen's guides changed (from s_guides_drawn): drawn again where they were and are */
+#define D_GUIDES            (1u << 18)
+/* The Wi-Fi or the clips page's list scrolled */
+#define D_LIST              (1u << 19)
+/* A main-screen button showed pressed or let go: the controls in s_down_redraw */
+#define D_DOWN              (1u << 20)
+/* Logs redraws that take TRACE_SLOW_US or more (and all on the keyboard page), and UI loops that start that late:
+   to find why typing and the on/off buttons lag */
+#define TRACE_REDRAW        0
+#define TRACE_SLOW_US       15000
 
 static ui_model_t s_m;                  /* owned by the UI task */
 static TaskHandle_t s_task;
@@ -126,6 +147,18 @@ static bool s_long_done;                /* the press was a long press: no tap on
 static bool s_tapped;                   /* the press already acted as the finger landed */
 static int64_t s_rec_since;             /* when the camera started recording, as the Tab5 learnt it */
 static int64_t s_next_repeat;
+static int s_tx[2], s_ty[2], s_tn;      /* the touches of the last poll */
+static int s_kb_fx, s_kb_fy;            /* where the finger on the keyboard's pressed key (kb_down) is */
+static int64_t s_down_at;               /* when the button shown pressed (s_m.down) was pressed */
+static bool s_down_held;                /* ... and the finger is still on it */
+static ui_hit_t s_due;                  /* BACK, LIVE or LIST tapped: it acts once it has shown pressed; HIT_NONE: none */
+static struct {
+    uint8_t kind;
+    int16_t index;
+} s_down_redraw[4];                     /* the main screen's buttons to draw again (D_DOWN): pressed, or let go */
+static int s_down_redraw_n;
+static uint32_t s_kb_redraw[4];         /* keyboard keys to draw again (D_KB_KEY), a bit per code 0..127 */
+static ui_settings_t s_guides_drawn;    /* the settings at the last redraw: the guides on the screen (D_GUIDES) */
 
 /* ---- Settings ---- */
 
@@ -171,14 +204,12 @@ static void settings_load(void)
             s_m.set.guide_opacity = 50;
         }
         if (blob[0] < 8) {
-            /* 7 had focus assist (peaking): gone, and with it the numbers CLEAN FEED keeps the overlays under */
+            /* 7 had focus assist (peaking), off here, and other numbers for the overlays CLEAN FEED keeps */
             s_m.set.video_tools &= UI_VT_ZEBRA | UI_VT_FALSE_COLOR;
             s_m.set.clean_feed = false;
             s_m.set.clean_restore = 0;
         }
-#if !VTOOLS_ENABLED
-        s_m.set.video_tools = 0;
-#endif
+        s_m.set.video_tools &= UI_VT_FALSE_COLOR | UI_VT_PEAKING;     /* zebra has no button */
         if (s_m.set.guide_ratio >= UI_GUIDE_COUNT) {
             s_m.set.guide_ratio = 0;
         }
@@ -389,7 +420,7 @@ static bool need_camera(void)
     return false;
 }
 
-/* ---- The Tab5's overlays: frame guide, grid, safe area, zebra, false colour ---- */
+/* ---- The Tab5's overlays: frame guide, grid, safe area, false colour, peaking ---- */
 
 /* The overlay (UI_OV_*) of an on/off button; 0 for CLEAN FEED */
 static uint8_t mon_bit(int i)
@@ -398,10 +429,8 @@ static uint8_t mon_bit(int i)
     case MON_GUIDE:       return UI_OV_GUIDE;
     case MON_GRID:        return UI_OV_GRID;
     case MON_SAFE_AREA:   return UI_OV_SAFE;
-#if VTOOLS_ENABLED
-    case MON_ZEBRA:       return UI_OV_ZEBRA;
     case MON_FALSE_COLOR: return UI_OV_FALSE_COLOR;
-#endif
+    case MON_PEAKING:     return UI_OV_PEAKING;
     default:              return 0;
     }
 }
@@ -418,21 +447,18 @@ static uint8_t overlays_on(void)
     return bits;
 }
 
-/* Switches the overlays in bits (UI_OV_*) on and the others off. The guides lie over the whole picture: a whole
-   redraw */
+/* Switches the overlays in bits (UI_OV_*) on and the others off. Drawn again only where they change: the guides
+   over the picture and the buttons that changed (D_GUIDES); false colour and peaking show in the next frame */
 static void set_overlays(uint8_t bits)
 {
     ui_settings_t *s = &s_m.set;
     s->guides = bits & UI_OV_GUIDE;
     s->grid = bits & UI_OV_GRID;
     s->safe = bits & UI_OV_SAFE;
-#if VTOOLS_ENABLED
-    s->video_tools = (uint8_t)((bits & UI_OV_ZEBRA ? UI_VT_ZEBRA : 0) | (bits & UI_OV_FALSE_COLOR ? UI_VT_FALSE_COLOR : 0));
-#else
-    s->video_tools = 0;
-#endif
+    s->video_tools = (uint8_t)((bits & UI_OV_FALSE_COLOR ? UI_VT_FALSE_COLOR : 0) |
+                               (bits & UI_OV_PEAKING ? UI_VT_PEAKING : 0));
     settings_changed();
-    s_dirty |= D_ALL;
+    s_dirty |= D_GUIDES | (s_m.popup == POP_TOOLS ? D_BOTTOM : 0);
 }
 
 /* An overlay (MON_*) on or off; on, it ends clean feed */
@@ -464,6 +490,13 @@ static void mon_toggle(int i)
 
 uint8_t ui_video_tools(void)
 {
+#if TRACE_REDRAW
+    /* Temporary: the tools on their own for a while after the start, to measure them on the live view */
+    const int64_t t = esp_timer_get_time() / 1000000;
+    if (t >= 20 && t < 65) {
+        return t < 35 ? UI_VT_FALSE_COLOR : t < 50 ? UI_VT_PEAKING : UI_VT_FALSE_COLOR | UI_VT_PEAKING;
+    }
+#endif
     return s_m.set.video_tools;
 }
 
@@ -492,6 +525,10 @@ static void open_page(ui_page_t p)
     s_m.page = p;
     s_m.popup = p == PAGE_NONE && s_m.clip_shown >= 0 ? POP_PLAYBACK : POP_NONE;
     s_fullscreen = p != PAGE_NONE;
+    s_m.kb_down = 0;
+    s_m.down = HIT_NONE;
+    s_down_held = false;
+    s_due.kind = HIT_NONE;
     s_dirty |= D_ALL;
 }
 
@@ -518,19 +555,24 @@ static void open_clips(void)
     cam_wifi_list_clips();
 }
 
+/* The clip PB_PREV or PB_NEXT (a) goes to, in the order they were recorded; -1: none. The list is newest first:
+   the clip recorded before is the next one in it */
+static int pb_neighbour(int a)
+{
+    const int i = s_m.clip_shown + (a == PB_PREV ? 1 : -1);
+    return (a == PB_PREV || a == PB_NEXT) && s_m.clip_shown >= 0 && i >= 0 && i < s_m.clip_n ? i : -1;
+}
+
 /* A control of the playback panel (ui_pb_t) */
 static void playback_action(int a)
 {
     switch (a) {
     case PB_PREV:
-    case PB_NEXT: {
-        /* The list is newest first: the clip recorded before is the next one in it */
-        const int i = s_m.clip_shown + (a == PB_PREV ? 1 : -1);
-        if (s_m.clip_shown >= 0 && i >= 0 && i < s_m.clip_n) {
-            show_clip(i);
+    case PB_NEXT:
+        if (pb_neighbour(a) >= 0) {
+            show_clip(pb_neighbour(a));
         }
         break;
-    }
     case PB_LIVE:
         show_clip(-1);
         break;
@@ -1191,11 +1233,14 @@ static void choose_network(int i)
 /* A key of the on-screen keyboard: a printable ASCII character, or UI_KB_* */
 static void kb_key(int code)
 {
-    s_dirty |= D_ALL;
+    /* Only what the key changes is drawn again: the text field, and the letters when SHIFT changes. SAVE and
+       CANCEL open another page, drawn whole */
+    const uint8_t shift = s_m.kb_shift;
     switch (code) {
     case UI_KB_SHIFT:
         /* Off, next letter, caps lock */
         s_m.kb_shift = (uint8_t)((s_m.kb_shift + 1) % 3);
+        s_dirty |= D_KB_LETTERS;
         return;
     case UI_KB_DEL:
         if (s_m.kb_len > 0) {
@@ -1204,6 +1249,7 @@ static void kb_key(int code)
         if (s_m.kb_len == 0 && s_m.kb_shift == 0 && s_m.kb_slot >= 0) {
             s_m.kb_shift = 1;
         }
+        s_dirty |= D_KB_FIELD | (s_m.kb_shift != shift ? D_KB_LETTERS : 0);
         return;
     case UI_KB_CANCEL:
         if (s_m.kb_slot == UI_KB_API_USER || s_m.kb_slot == UI_KB_API_PASS) {
@@ -1254,6 +1300,26 @@ static void kb_key(int code)
     }
     s_m.kb_text[s_m.kb_len++] = c;
     s_m.kb_text[s_m.kb_len] = 0;
+    s_dirty |= D_KB_FIELD | (s_m.kb_shift != shift ? D_KB_LETTERS : 0);
+}
+
+/* A keyboard key to draw again (its code; 0: none) */
+static void kb_redraw_key(int code)
+{
+    if (code > 0 && code < 128) {
+        s_kb_redraw[code >> 5] |= 1u << (code & 31);
+        s_dirty |= D_KB_KEY;
+    }
+}
+
+/* The key shown pressed (its code; 0: none) */
+static void kb_set_down(int code)
+{
+    if (s_m.kb_down != code) {
+        kb_redraw_key(s_m.kb_down);
+        kb_redraw_key(code);
+        s_m.kb_down = (int8_t)code;
+    }
 }
 
 /* Settings the camera did not take: it shows its own again, say where to set them */
@@ -1354,6 +1420,91 @@ static void menu_item(int item)
 
 /* ---- Touch ---- */
 
+/* A control that shows pressed while the finger is on it: a page's (a row of a list only on a network or clip), or
+   the playback panel's (previous and next only when there is a clip to go to) */
+static bool shows_down(const ui_hit_t *h)
+{
+    switch (h->kind) {
+    case HIT_PLAYBACK:
+        return h->index == PB_LIVE || h->index == PB_LIST || pb_neighbour(h->index) >= 0;
+    case HIT_MENU_TAB:
+    case HIT_MENU_ITEM:
+    case HIT_PAGE_BACK:
+    case HIT_PAGE_PREV:
+    case HIT_PAGE_NEXT:
+    case HIT_PRESETS_SAVE:
+    case HIT_PRESETS_LOAD:
+    case HIT_PRESETS_CLEAR:
+    case HIT_PRESETS_SD_SAVE:
+    case HIT_PRESETS_SD_LOAD:
+    case HIT_WIFI_SCAN:
+    case HIT_CLIP_REFRESH:
+    case HIT_PIN_KEY:
+    case HIT_PIN_CANCEL:
+        return true;
+    case HIT_WIFI_LIST:
+    case HIT_CLIP_LIST:
+        return h->index >= 0;
+    default:
+        return false;
+    }
+}
+
+/* The main screen's button of this kind and index to draw again (D_DOWN) */
+static void down_redraw(ui_hit_kind_t kind, int index)
+{
+    if (kind != HIT_NONE && s_down_redraw_n < (int)(sizeof(s_down_redraw) / sizeof(s_down_redraw[0]))) {
+        s_down_redraw[s_down_redraw_n].kind = (uint8_t)kind;
+        s_down_redraw[s_down_redraw_n].index = (int16_t)index;
+        s_down_redraw_n++;
+        s_dirty |= D_DOWN;
+    } else if (kind != HIT_NONE) {
+        s_dirty |= D_ALL;
+    }
+}
+
+/* Shows the control of this kind and index pressed; HIT_NONE: none. A page is drawn whole (where it changed), the
+   main screen only where the button was and is */
+static void set_down(ui_hit_kind_t kind, int index)
+{
+    if (s_m.down != kind || s_m.down_index != index) {
+        if (s_m.page == PAGE_NONE) {
+            down_redraw((ui_hit_kind_t)s_m.down, s_m.down_index);
+            down_redraw(kind, index);
+        } else {
+            s_dirty |= D_ALL;
+        }
+        s_m.down = (uint8_t)kind;
+        s_m.down_index = (int16_t)index;
+    }
+}
+
+/* BACK: from the Wi-Fi page to the menu's REMOTE tab it was opened from, from the others to the main screen */
+static void page_back(void)
+{
+    if (s_m.page == PAGE_WIFI) {
+        s_m.menu_tab = 1;
+        s_m.menu_page = 0;
+    }
+    open_page(s_m.page == PAGE_WIFI ? PAGE_MENU : PAGE_NONE);
+}
+
+/* The pressed button lets go once the finger is off it and it has shown pressed for DOWN_SHOW_US; then a tapped
+   BACK closes the page, LIVE or LIST the playback panel */
+static void down_tick(void)
+{
+    if (s_m.down != HIT_NONE && !s_down_held && esp_timer_get_time() - s_down_at >= DOWN_SHOW_US) {
+        const ui_hit_t due = s_due;
+        s_due.kind = HIT_NONE;
+        set_down(HIT_NONE, 0);
+        if (due.kind == HIT_PAGE_BACK) {
+            page_back();
+        } else if (due.kind == HIT_PLAYBACK) {
+            playback_action(due.index);
+        }
+    }
+}
+
 /* The pressed control (s_press, of kind k) repeats while held: the steps up and down, and DEL */
 static bool repeats(ui_hit_kind_t k)
 {
@@ -1393,6 +1544,10 @@ static void press(void)
         break;
     case HIT_FOCUS:
         if (need_camera()) {
+            if (s_m.cam.lv_zoom == 1) {
+                /* Movie Servo AF holds the focus at 1x; the camera pauses it in the magnified view */
+                toast("Switch to 6x to focus (or Movie Servo AF off)");
+            }
             focus_to(s_press.frac);
         }
         break;
@@ -1425,7 +1580,12 @@ static void tap(void)
         open_clips();
         break;
     case HIT_PLAYBACK:
-        playback_action(h.index);
+        if ((h.index == PB_LIVE || h.index == PB_LIST) && s_m.down == HIT_PLAYBACK && s_m.down_index == h.index) {
+            /* As the finger lifts, once it has shown pressed (down_tick): both close the panel */
+            s_due = h;
+        } else {
+            playback_action(h.index);
+        }
         break;
     case HIT_SHUTTER:
     case HIT_IRIS:
@@ -1558,12 +1718,12 @@ static void tap(void)
         s_dirty |= D_ALL;
         break;
     case HIT_PAGE_BACK:
-        /* From the Wi-Fi page back to the menu's REMOTE tab it was opened from */
-        if (s_m.page == PAGE_WIFI) {
-            s_m.menu_tab = 1;
-            s_m.menu_page = 0;
+        /* As the finger lifts: once BACK has shown pressed long enough (down_tick) */
+        if (s_m.down == HIT_PAGE_BACK) {
+            s_due = h;
+        } else {
+            page_back();
         }
-        open_page(s_m.page == PAGE_WIFI ? PAGE_MENU : PAGE_NONE);
         break;
     case HIT_WIFI_SCAN:
         if (!s_m.net_scanning) {
@@ -1649,12 +1809,72 @@ static void pinch(const int *xs, const int *ys)
     }
 }
 
-/* Reads the touch panel and acts on it: press, tap, drag, long press, repeats of a held control, pinch */
-static void poll_touch(void)
+/* Fingers on the screen are further apart than this, and move less between two polls */
+#define TOUCH_TRACK         60
+
+/* A touch at x, y is a finger that was down at the last poll already */
+static bool touch_known(int x, int y)
 {
-    int xs[2] = {0, 0}, ys[2] = {0, 0};
-    const int n = read_touch(xs, ys);
-    const int64_t now = esp_timer_get_time();
+    for (int i = 0; i < s_tn; i++) {
+        if (abs(x - s_tx[i]) <= TOUCH_TRACK && abs(y - s_ty[i]) <= TOUCH_TRACK) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * The keyboard page: every finger that lands presses its key, also while the other is still down (typing with
+ * two fingers, where the main screen would see a pinch). The key under the last finger shows pressed until that
+ * finger lifts; DEL repeats while it is held.
+ */
+static void kb_touch(const int *xs, const int *ys, int n, int64_t now)
+{
+    /* Nothing left for touch_screen() to do (tap, repeat, drag) when SAVE or CANCEL opens a page under the finger */
+    s_down = n > 0;
+    s_moved = true;
+    s_tapped = true;
+    s_pinch = false;
+    s_press.kind = HIT_NONE;
+    if (s_m.kb_down) {
+        int i = 0;
+        while (i < n && (abs(xs[i] - s_kb_fx) > TOUCH_TRACK || abs(ys[i] - s_kb_fy) > TOUCH_TRACK)) {
+            i++;
+        }
+        if (i == n) {
+            kb_set_down(0);             /* lifted */
+        } else {
+            s_kb_fx = xs[i];
+            s_kb_fy = ys[i];
+            if (s_m.kb_down == UI_KB_DEL && now >= s_next_repeat) {
+                s_next_repeat = now + REPEAT_US;
+                kb_key(UI_KB_DEL);
+            }
+        }
+    }
+    for (int i = 0; i < n && s_m.page == PAGE_KEYBOARD; i++) {
+        if (touch_known(xs[i], ys[i])) {
+            continue;
+        }
+        const ui_hit_t h = ui_hit_test(&s_m, xs[i], ys[i]);
+        if (h.kind != HIT_KB_KEY) {
+            continue;
+        }
+        s_kb_fx = xs[i];
+        s_kb_fy = ys[i];
+        s_next_repeat = now + REPEAT_DELAY_US;
+        kb_set_down(h.index);
+        kb_key(h.index);
+    }
+}
+
+/* Acts on the touches (n, at xs, ys) everywhere but the keyboard: press, tap, drag, long press, repeats of a held
+   control, pinch */
+static void touch_screen(const int *xs, const int *ys, int n, int64_t now)
+{
+    if (n != 1) {
+        s_down_held = false;            /* lifted, or a second finger: the pressed button lets go (down_tick) */
+    }
     if (n == 2) {
         pinch(xs, ys);
         s_down = true;
@@ -1679,18 +1899,35 @@ static void poll_touch(void)
         s_next_repeat = now + REPEAT_DELAY_US;
         s_press_at = now;
         s_long_done = false;
+        const ui_page_t page = s_m.page;
+        /* Before it acts: previous or next stays pressed on the last clip it goes to */
+        const bool shows = shows_down(&s_press);
         press();
-        /* Buttons act as the finger lands. The picture (drag, pinch), the Wi-Fi list (tap or scroll) and GUIDE,
-           GRID and SAFE AREA (tap or hold) wait for it to lift; sliders and focus follow the finger */
+        /* Buttons act as the finger lands. The picture (drag, pinch), the Wi-Fi list (tap or scroll), GUIDE, GRID
+           and SAFE AREA (tap or hold), and BACK, LIVE and LIST (shown pressed first) wait for it to lift; sliders
+           and focus follow the finger */
         const ui_hit_kind_t k = s_press.kind;
         s_tapped = k != HIT_VIDEO && k != HIT_SLIDER && k != HIT_FOCUS && k != HIT_WIFI_LIST && k != HIT_CLIP_LIST &&
-                   !(k == HIT_MON_TOGGLE && mon_tool(s_press.index) >= 0);
+                   k != HIT_PAGE_BACK && !(k == HIT_MON_TOGGLE && mon_tool(s_press.index) >= 0) &&
+                   !(k == HIT_PLAYBACK && (s_press.index == PB_LIVE || s_press.index == PB_LIST));
         if (s_tapped) {
             tap();
+        }
+        /* A page's or the playback panel's button shows pressed while the finger is on it, unless it opened
+           another page */
+        if (shows && s_m.page == page && (page != PAGE_NONE || s_m.popup == POP_PLAYBACK)) {
+            set_down(s_press.kind, s_press.index);
+            s_down_at = now;
+            s_down_held = true;
         }
     } else if (down) {
         if (abs(x - s_x0) > TAP_SLOP || abs(y - s_y0) > TAP_SLOP) {
             s_moved = true;
+            if (s_press.kind == HIT_WIFI_LIST || s_press.kind == HIT_CLIP_LIST) {
+                /* Scrolling, not choosing: the row lets go at once */
+                s_down_held = false;
+                set_down(HIT_NONE, 0);
+            }
         }
         if (s_m.zoomed && s_press.kind == HIT_VIDEO && s_moved) {
             /* One finger moves the zoomed area: the picture follows the finger, at half its travel */
@@ -1703,14 +1940,14 @@ static void poll_touch(void)
             const int16_t to = (int16_t)clampi(s_m.net_scroll - (y - s_y), 0, ui_net_scroll_max(&s_m));
             if (to != s_m.net_scroll) {
                 s_m.net_scroll = to;
-                s_dirty |= D_ALL;
+                s_dirty |= D_LIST;
             }
         }
         if (s_press.kind == HIT_CLIP_LIST && s_moved) {
             const int16_t to = (int16_t)clampi(s_m.clip_scroll - (y - s_y), 0, ui_clip_scroll_max(&s_m));
             if (to != s_m.clip_scroll) {
                 s_m.clip_scroll = to;
-                s_dirty |= D_ALL;
+                s_dirty |= D_LIST;
             }
         }
         s_x = x;
@@ -1733,13 +1970,29 @@ static void poll_touch(void)
             press();
         }
     } else if (s_down) {
-        /* Lifted: a tap on the picture, the Wi-Fi list or an overlay button acts now, unless the finger moved or it
-           was a long press */
+        /* Lifted: a tap on the picture, the Wi-Fi list, an overlay button, BACK, LIVE or LIST acts now, unless the
+           finger moved or it was a long press */
         if (!s_tapped && !s_moved && !s_long_done && s_press.kind != HIT_SLIDER && s_press.kind != HIT_FOCUS) {
             tap();
         }
     }
     s_down = down;
+}
+
+/* Reads the touch panel and acts on it */
+static void poll_touch(void)
+{
+    int xs[2] = {0, 0}, ys[2] = {0, 0};
+    const int n = read_touch(xs, ys);
+    const int64_t now = esp_timer_get_time();
+    if (s_m.page == PAGE_KEYBOARD) {
+        kb_touch(xs, ys, n, now);
+    } else {
+        touch_screen(xs, ys, n, now);
+    }
+    s_tn = n;
+    memcpy(s_tx, xs, sizeof(s_tx));
+    memcpy(s_ty, ys, sizeof(s_ty));
 }
 
 /* ---- Redraw ---- */
@@ -1964,10 +2217,17 @@ static void redraw(void)
         d &= ~D_FOCUS;
         s_dirty = D_FOCUS;
     }
-    /* Pages cover the main screen's parts: they are only drawn whole */
+    /* Pages cover the main screen's parts: they are only drawn whole, but for the keyboard's parts that typing
+       changes */
     if (s_m.page != PAGE_NONE) {
-        d &= D_ALL;
+        d &= D_ALL | (s_m.page == PAGE_KEYBOARD ? D_KB : 0) |
+             (s_m.page == PAGE_WIFI || s_m.page == PAGE_CLIPS ? D_LIST : 0);
     }
+    uint32_t keys[4];
+    memcpy(keys, s_kb_redraw, sizeof(keys));
+    memset(s_kb_redraw, 0, sizeof(s_kb_redraw));
+    const int downs = s_down_redraw_n;
+    s_down_redraw_n = 0;
     if (!d) {
         return;
     }
@@ -1976,8 +2236,27 @@ static void redraw(void)
     }
     /* Only this task draws; overlay_commit() swaps the result in for the renderer */
     if (d & D_ALL) {
-        ui_draw_all(&s_m);
+        ui_draw_changed(&s_m);
+    } else if (s_m.page == PAGE_KEYBOARD) {
+        if (d & D_KB_FIELD) {
+            ui_draw_kb_field(&s_m);
+        }
+        if (d & D_KB_LETTERS) {
+            ui_draw_kb_letters(&s_m);
+        }
+        for (int c = 1; c < 128 && (d & D_KB_KEY); c++) {
+            if (keys[c >> 5] & (1u << (c & 31))) {
+                ui_draw_kb_key(&s_m, c);
+            }
+        }
+    } else if (s_m.page != PAGE_NONE) {
+        if (d & D_LIST) {
+            ui_draw_list(&s_m);
+        }
     } else {
+        if (d & D_GUIDES) {
+            ui_draw_guides_changed(&s_m, &s_guides_drawn);
+        }
         if (d & D_TOP) {
             ui_draw_top(&s_m);
         } else if (d & D_POWER) {
@@ -1996,6 +2275,9 @@ static void redraw(void)
         if (d & D_BOTTOM) {
             ui_draw_bottom(&s_m);
         } else {
+            for (int i = 0; i < downs && (d & D_DOWN); i++) {
+                ui_draw_control(&s_m, s_down_redraw[i].kind, s_down_redraw[i].index);
+            }
             if (d & D_RECORD) {
                 ui_draw_record(&s_m);
             }
@@ -2016,7 +2298,14 @@ static void redraw(void)
     /* What the badges show now, to tell whether a camera or battery report changes them */
     ui_power_text(&s_m, s_power_drawn, sizeof(s_power_drawn));
     ui_m5bat_text(&s_m, s_m5bat_drawn, sizeof(s_m5bat_drawn));
+    s_guides_drawn = s_m.set;
     overlay_commit();
+#if TRACE_REDRAW
+    const int64_t took = esp_timer_get_time() - now;
+    if (took >= TRACE_SLOW_US || s_m.page == PAGE_KEYBOARD) {
+        ESP_LOGI(TAG, "Redraw 0x%05" PRIx32 " (page %d) in %d ms", d, (int)s_m.page, (int)(took / 1000));
+    }
+#endif
 }
 
 
@@ -2053,11 +2342,219 @@ static void blink_tick(void)
     }
 }
 
+#if TRACE_REDRAW
+/* Once at the start: how long the main screen's parts take to draw (temporary) */
+static void bench_redraw(void)
+{
+    static ui_model_t m;
+    m = s_m;
+    m.page = PAGE_NONE;
+    m.live = true;
+    m.set.guides = m.set.grid = m.set.safe = true;
+    for (int rep = 0; rep < 3; rep++) {
+        int64_t t[8];
+        t[0] = esp_timer_get_time();
+        ui_draw_all(&m);
+        t[1] = esp_timer_get_time();
+        overlay_commit();
+        t[2] = esp_timer_get_time();
+        gfx_clear(0, 0, OV_W, OV_H);
+        t[3] = esp_timer_get_time();
+        ui_draw_top(&m);
+        t[4] = esp_timer_get_time();
+        ui_draw_status(&m);
+        t[5] = esp_timer_get_time();
+        ui_draw_bottom(&m);
+        t[6] = esp_timer_get_time();
+        overlay_commit();
+        t[7] = esp_timer_get_time();
+        ESP_LOGI(TAG, "Bench: whole %d + commit %d ms | clear with guides %d, top %d, status %d, bottom %d, "
+                 "commit %d ms", (int)(t[1] - t[0]) / 1000, (int)(t[2] - t[1]) / 1000, (int)(t[3] - t[2]) / 1000,
+                 (int)(t[4] - t[3]) / 1000, (int)(t[5] - t[4]) / 1000, (int)(t[6] - t[5]) / 1000,
+                 (int)(t[7] - t[6]) / 1000);
+    }
+    int64_t t[6];
+    t[0] = esp_timer_get_time();
+    gfx_set(0, 0, OV_W, OV_H, 0, 255);
+    t[1] = esp_timer_get_time();
+    overlay_commit();
+    t[2] = esp_timer_get_time();
+    gfx_fill(0, 0, OV_W, OV_H, 0x808080, 128);
+    t[3] = esp_timer_get_time();
+    uint32_t sum = 0;
+    for (int y = 0; y < OV_H; y++) {
+        const ov_px_t *r = overlay_row(y);
+        for (int x = 0; x < OV_W; x++) {
+            sum += r[x];
+        }
+    }
+    t[4] = esp_timer_get_time();
+    gfx_clip_reset();
+    m.set.guides = m.set.grid = m.set.safe = false;
+    ui_draw_all(&m);
+    t[5] = esp_timer_get_time();
+    ESP_LOGI(TAG, "Bench: set %d, commit of uniform rows %d, blend %d, read %d ms (%"PRIu32"), whole without guides "
+             "%d ms", (int)(t[1] - t[0]) / 1000, (int)(t[2] - t[1]) / 1000, (int)(t[3] - t[2]) / 1000,
+             (int)(t[4] - t[3]) / 1000, sum & 1, (int)(t[5] - t[4]) / 1000);
+    /* Toggles as the buttons do them: the guides where they change, the buttons' row, the commit */
+    overlay_commit();
+    static const struct { const char *name; uint8_t bits; } toggles[] = {
+        {"grid on", 2}, {"safe area on", 6}, {"guide on", 7}, {"clean feed", 0}, {"all back", 7},
+        {"false colour on", 15}, {"peaking on", 31}, {"both off", 7},
+    };
+    m.set.guide_ratio = 2;
+    for (size_t i = 0; i < sizeof(toggles) / sizeof(toggles[0]); i++) {
+        const ui_settings_t before = m.set;
+        m.set.guides = toggles[i].bits & 1;
+        m.set.grid = toggles[i].bits & 2;
+        m.set.safe = toggles[i].bits & 4;
+        m.set.clean_feed = toggles[i].bits == 0;
+        m.set.video_tools = (uint8_t)((toggles[i].bits & 8 ? UI_VT_FALSE_COLOR : 0) |
+                                      (toggles[i].bits & 16 ? UI_VT_PEAKING : 0));
+        const int64_t a = esp_timer_get_time();
+        ui_draw_guides_changed(&m, &before);
+        const int64_t b = esp_timer_get_time();
+        overlay_commit();
+        ESP_LOGI(TAG, "Bench: %s: draw %d + commit %d ms", toggles[i].name, (int)(b - a) / 1000,
+                 (int)(esp_timer_get_time() - b) / 1000);
+    }
+    /* Drawing primitives, 50 each, in ms for all 50 */
+    {
+        int64_t q[8];
+        q[0] = esp_timer_get_time();
+        for (int i = 0; i < 50; i++) gfx_text(&font_20s, 100, 330, "CLEAN FEED", 0xFFFFFF, 255);
+        q[1] = esp_timer_get_time();
+        for (int i = 0; i < 50; i++) gfx_text_plain(&font_20s, 100, 330, "CLEAN FEED", 0xFFFFFF, 255);
+        q[2] = esp_timer_get_time();
+        for (int i = 0; i < 50; i++) gfx_rrect_stroke(100, 300, 270, 48, 8, 2, 0x848484, 255);
+        q[3] = esp_timer_get_time();
+        for (int i = 0; i < 50; i++) gfx_rrect(100, 300, 270, 48, 8, 0x101010, 200);
+        q[4] = esp_timer_get_time();
+        volatile int w = 0;
+        for (int i = 0; i < 50; i++) w += gfx_text_width(&font_20s, "CLEAN FEED");
+        q[5] = esp_timer_get_time();
+        for (int i = 0; i < 50; i++) gfx_fill(100, 300, 270, 48, 0x101010, 200);
+        q[6] = esp_timer_get_time();
+        m.page = PAGE_NONE;
+        for (int i = 0; i < 50; i++) ui_draw_region(&m, 640, 400, 4, 4);
+        q[7] = esp_timer_get_time();
+        ESP_LOGI(TAG, "Bench x50: text %d, text plain %d, rrect outline %d, rrect %d, text width %d, fill %d, "
+                 "4x4 region of the main screen %d ms", (int)(q[1] - q[0]) / 1000, (int)(q[2] - q[1]) / 1000,
+                 (int)(q[3] - q[2]) / 1000, (int)(q[4] - q[3]) / 1000, (int)(q[5] - q[4]) / 1000,
+                 (int)(q[6] - q[5]) / 1000, (int)(q[7] - q[6]) / 1000);
+        overlay_commit();
+    }
+    /* The Wi-Fi list scrolled */
+    m.page = PAGE_WIFI;
+    m.net_n = 12;
+    for (int i = 0; i < m.net_n; i++) {
+        snprintf(m.nets[i].ssid, sizeof(m.nets[i].ssid), "Network %d", i);
+        m.nets[i].rssi = -50;
+    }
+    m.net_scroll = 0;
+    ui_draw_all(&m);
+    overlay_commit();
+    for (int i = 1; i <= 3; i++) {
+        m.net_scroll = (int16_t)(i * 30);
+        const int64_t a = esp_timer_get_time();
+        ui_draw_list(&m);
+        const int64_t b = esp_timer_get_time();
+        overlay_commit();
+        ESP_LOGI(TAG, "Bench: list scrolled: draw %d + commit %d ms", (int)(b - a) / 1000,
+                 (int)(esp_timer_get_time() - b) / 1000);
+    }
+    /* Smart redraws: nothing changed (the fingerprints alone), then what a tap or a report changes on the pages */
+    {
+        static const struct { const char *name; int page, tab; } cases[] = {
+            {"main screen", PAGE_NONE, 0}, {"menu RECORD", PAGE_MENU, 0}, {"menu REMOTE", PAGE_MENU, 1},
+            {"presets", PAGE_PRESETS, 0},
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            m.page = (ui_page_t)cases[i].page;
+            m.menu_tab = (uint8_t)cases[i].tab;
+            m.menu_page = 0;
+            ui_draw_all(&m);
+            overlay_commit();
+            int64_t q0 = esp_timer_get_time();
+            ui_draw_changed(&m);
+            int64_t q1 = esp_timer_get_time();
+            /* A message in the status bar */
+            snprintf(m.cam.status, sizeof(m.cam.status), "Bench message %d", (int)i);
+            ui_draw_changed(&m);
+            int64_t q2 = esp_timer_get_time();
+            overlay_commit();
+            int64_t q3 = esp_timer_get_time();
+            /* A setting the page shows */
+            m.set.live_view = !m.set.live_view;
+            m.set.power_voltage = !m.set.power_voltage;
+            ui_draw_changed(&m);
+            int64_t q4 = esp_timer_get_time();
+            overlay_commit();
+            int64_t q5 = esp_timer_get_time();
+            ESP_LOGI(TAG, "Bench smart, %s: unchanged %d ms | message %d + commit %d ms | setting %d + commit %d ms",
+                     cases[i].name, (int)(q1 - q0) / 1000, (int)(q2 - q1) / 1000, (int)(q3 - q2) / 1000,
+                     (int)(q4 - q3) / 1000, (int)(q5 - q4) / 1000);
+        }
+    }
+    /* False colour and peaking on a live view picture (1088 x 576) in PSRAM, edges every 16 pixels */
+    {
+        const int w = 1088, h = 576;
+        uint16_t *pic = heap_caps_malloc((size_t)w * h * 2, MALLOC_CAP_SPIRAM);
+        static const uint8_t modes[3] = {UI_VT_FALSE_COLOR, UI_VT_PEAKING, UI_VT_FALSE_COLOR | UI_VT_PEAKING};
+        int ms[3] = {0};
+        for (int k = 0; pic && k < 3; k++) {
+            for (int y = 0; y < h; y++) {
+                for (int x = 0; x < w; x++) {
+                    pic[y * w + x] = (uint16_t)((((x / 16 + y / 16) & 1) ? 0x8410 : 0x2104) + (x & 7));
+                }
+            }
+            const int64_t a = esp_timer_get_time();
+            vtools_apply(pic, w, h, w, modes[k]);
+            ms[k] = (int)((esp_timer_get_time() - a) / 1000);
+        }
+        heap_caps_free(pic);
+        ESP_LOGI(TAG, "Bench tools %dx%d: false colour %d, peaking %d, both %d ms", w, h, ms[0], ms[1], ms[2]);
+        /* The same picture's rows through a band of 16 rows in internal RAM, as the band renderer has them */
+        uint16_t *band = heap_caps_malloc((size_t)w * 16 * 2, MALLOC_CAP_INTERNAL);
+        for (int k = 0; band && k < 3; k++) {
+            for (int y = 0; y < 16; y++) {
+                for (int x = 0; x < w; x++) {
+                    band[y * w + x] = (uint16_t)((((x / 16 + y / 16) & 1) ? 0x8410 : 0x2104) + (x & 7));
+                }
+            }
+            const int64_t a = esp_timer_get_time();
+            vtools_begin(w - 12, modes[k]);
+            for (int y = 0; y < h; y += 16) {
+                vtools_rows(band + 6, 15, w, band + 6 + 15 * w);
+                vtools_rows(band + 6 + 15 * w, 1, w, y + 16 < h ? band + 6 : NULL);
+            }
+            ms[k] = (int)((esp_timer_get_time() - a) / 1000);
+        }
+        heap_caps_free(band);
+        ESP_LOGI(TAG, "Bench tools in internal RAM bands: false colour %d, peaking %d, both %d ms", ms[0], ms[1], ms[2]);
+    }
+    s_dirty = D_ALL;
+}
+#endif
+
 /* The UI loop: every POLL_MS, or sooner when the camera or the HDMI input reports a change */
 static void ui_task(void *arg)
 {
+#if TRACE_REDRAW
+    bench_redraw();
+#endif
+#if TRACE_REDRAW
+    int64_t ended = 0;
+#endif
     while (true) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(POLL_MS));
+#if TRACE_REDRAW
+        /* A loop that starts late after the last one ended: other tasks held the core */
+        const int64_t t = esp_timer_get_time();
+        if (ended && t - ended > POLL_MS * 1000 + TRACE_SLOW_US) {
+            ESP_LOGI(TAG, "UI loop late: %d ms after the last", (int)((t - ended) / 1000));
+        }
+#endif
         poll_touch();
         take_updates();
         cam_focus_flush();          /* the lens follows the whole drag, also when the queue was full */
@@ -2065,7 +2562,11 @@ static void ui_task(void *arg)
         refused_tick();
         fps_rows_tick();
         blink_tick();
+        down_tick();
         redraw();
+#if TRACE_REDRAW
+        ended = esp_timer_get_time();
+#endif
     }
 }
 
@@ -2090,6 +2591,7 @@ void ui_start(void)
     cam_get(&s_m.cam);
     cam_set_change_callback(cam_changed);
     s_dirty = D_ALL;
-    /* Core 1: the band renderer (blit task) composites on core 0 and must not wait for drawing */
-    xTaskCreatePinnedToCore(ui_task, "ui", 6 * 1024, NULL, 4, &s_task, 1);
+    /* Core 1: the band renderer (blit task) composites on core 0 and must not wait for drawing. Above the renderer
+       (5) and its helper (6) there: a touch and what it changes are drawn at once, not after the frames in flight */
+    xTaskCreatePinnedToCore(ui_task, "ui", 6 * 1024, NULL, 7, &s_task, 1);
 }

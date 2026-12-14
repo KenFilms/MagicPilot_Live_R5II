@@ -1,5 +1,5 @@
 {
-  "name": "MagicPilot LIVE",
+  "name": "MagicPilot LIVE R5 II (HTTP, port 8080)",
   "version": "v1.0.0",
   "new_install_improv_wait_time": 0,
   "builds": [
@@ -7,7 +7,7 @@
       "chipFamily": "ESP32-P4",
       "parts": [
         {
-          "path": "MagicPilot_LIVE-m5stack-tab5.bin",
+          "path": "MagicPilot_LIVE_R5II-v1.0.0-http-8080.bin",
           "offset": 0
         }
       ]

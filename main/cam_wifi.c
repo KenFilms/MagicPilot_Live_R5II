@@ -53,6 +53,7 @@ static const char *TAG = "cam_wifi";
 #define REFRESH_NO_POLL_MS  2000        /* ... or this often if the camera has no event polling */
 #define REFRESH_QUIET_MS    2000        /* but not this soon after a command (a slider would jump back) */
 #define CMD_BURST_MS        250         /* commands in a row at most this long while a live view frame is due */
+#define PROBE_SERVO_AF      1           /* asks the camera once for Movie Servo AF (temporary) */
 #define TRACE_REQUESTS      1           /* every request to the log: method, path, status, time (to find what the
                                            camera's API was asked last when it stops answering) */
 #define BUF_SIZE            (96 * 1024) /* an answer: the first poll reports every setting */
@@ -1765,10 +1766,26 @@ static void link_task(void *arg)
         }
         http(HTTP_METHOD_GET, "/ccapi", NULL, HTTP_TIMEOUT_MS, true);
         ESP_LOGI(TAG, "Camera API at " SCHEME "://%s:%d/ccapi", s_host, CONFIG_CAM_CCAPI_PORT);
+#if PROBE_SERVO_AF
+        /* Endpoints about servo AF in the camera's list (temporary: can the Tab5 switch Movie Servo AF?) */
+        for (const char *p = strstr(s_buf, "servo"); p; p = strstr(p + 1, "servo")) {
+            const char *b = p, *e = p;
+            while (b > s_buf && b[-1] != '"') {
+                b--;
+            }
+            while (*e && *e != '"') {
+                e++;
+            }
+            ESP_LOGI(TAG, "Probe: endpoint %.*s", (int)(e - b), b);
+        }
+#endif
         read_endpoint_list(s_buf);
         cam_set_link(CAM_LINK_CONNECTING, "Reading the camera");
         read_ep(EP_DEVICE, true);
         read_path("/ccapi/ver100/shooting/control/moviemode", "moviemode", true);
+#if PROBE_SERVO_AF
+        read_path("/ccapi/ver100/shooting/settings/movieservoaf", "movieservoaf", true);
+#endif
         read_settings(true);
         for (size_t i = 0; i < READ_COUNT; i++) {
             read_ep(READ[i], true);

@@ -15,3 +15,4 @@ sdkconfig.m5stack-tab5
 sdkconfig.old
 tools/preview/preview
 .DS_Store
+release/

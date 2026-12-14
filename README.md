@@ -2,6 +2,14 @@
 
 ### 🎬 A touchscreen monitor and remote for the Canon EOS R5 Mark II, over the camera's own Wi-Fi, with the settings hidden in its menus one tap away.
 
+🌐 **Website:** [kenfilms.github.io/MagicPilot_Live_R5II](https://kenfilms.github.io/MagicPilot_Live_R5II/)
+
+[![Install MagicPilot LIVE from your browser, in Chrome, Edge or Firefox, onto an M5Stack Tab5](images/install-button.svg)](https://kenfilms.github.io/MagicPilot_Live_R5II/#install)
+
+⚡ **Easy install:** connect the Tab5's USB-C port to your computer and click **Install from your browser** in the
+[web installer](https://kenfilms.github.io/MagicPilot_Live_R5II/#install), in desktop Chrome, Edge or Firefox. No
+build tools needed. [More options](#2-flash-the-tab5)
+
 ![ESP-IDF](https://img.shields.io/badge/ESP--IDF-5.5.5-green)
 ![Platform](https://img.shields.io/badge/platform-M5Stack%20Tab5-blue)
 ![MCU](https://img.shields.io/badge/MCU-ESP32--P4-E7352C)
@@ -32,7 +40,7 @@ Tested on an EOS R5 Mark II with firmware 1.3.2, November 2026.
 | 🎥 | **Record** | Start and stop, with a REC timer. |
 | 🎞️ | **Clips** | The clips on the cards, newest first, with thumbnails. |
 | ⚙️ | **Record settings** | Movie format, resolution, frame rate, quality, picture style, sharpness, HDR PQ, high frame rate, cropping, sound. |
-| 📐 | **Display tools** | Frame guides, grid, safe area, clean feed, brightness. |
+| 📐 | **Display tools** | Frame guides, grid, safe area, clean feed, false colour, focus peaking, brightness. |
 
 ## Hardware
 
@@ -86,8 +94,15 @@ Note all four: HTTPS and the port for step 2, the user name and password for ste
 
 ![The Tab5 with a USB-C data cable in its USB-C port, running to the computer; the USB-A port above it stays free](images/guide/usb-c.svg)
 
-Install [PlatformIO](https://platformio.org/install) (the VS Code extension, or `brew install platformio`), connect
-the Tab5 and run in the project folder:
+**From your browser:** open the **[browser installer](https://kenfilms.github.io/MagicPilot_Live_R5II/#install)** in
+desktop Chrome, Edge or Firefox (151 or later), connect the Tab5's **USB-C** port with a USB data cable and click the
+button that matches the camera's HTTPS setting from step 1: **HTTPS, port 443** or **HTTP, port 8080**. It writes
+v1.0.0. Installing clears the Tab5's settings, presets, network and login; presets saved with **SAVE TO SD** come back
+with **LOAD FROM SD**. The same images are in [`docs/install/`](docs/install/), written at address `0x0`:
+`esptool --chip esp32p4 write-flash 0x0 MagicPilot_LIVE_R5II-v1.0.0-https-443.bin`.
+
+**From source** (any other port): install [PlatformIO](https://platformio.org/install) (the VS Code extension, or
+`brew install platformio`), connect the Tab5 and run in the project folder:
 
 ```sh
 pio run -t menuconfig   # MagicPilot LIVE → Canon camera (Camera Control API): HTTPS and the port from step 1
@@ -96,8 +111,7 @@ pio run -t upload
 
 Leave the network, IP address and API login empty: they're set on the Tab5 (a login entered here ends up in
 `sdkconfig.m5stack-tab5`: don't commit it). ESP-IDF ≥ 5.5.3 works too: `idf.py set-target esp32p4`, then
-`idf.py menuconfig build flash`. There's no ready-made Canon image yet: the
-[browser installer](https://kenfilms.github.io/MagicPilot_Live/#install) is the Blackmagic version's.
+`idf.py menuconfig build flash`.
 
 ### 3. Camera: start its Wi-Fi
 
@@ -111,8 +125,9 @@ Not in *Network settings → Connection settings*: that wizard has no Camera Con
 
 ![Six Tab5 screens: the settings icon (1); on the REMOTE tab, Choose network (2); the camera's network, marked CAMERA (3); its password, then SAVE (4); back on the REMOTE tab, Camera login (5); the user name, then SAVE (6)](images/guide/tab5-join.svg)
 
-Until the camera is connected, the settings icon (1) opens the REMOTE tab: it lists the three connection steps,
-ticks the ones done and marks the next in orange.
+Until the camera is connected, the settings icon (1) opens the REMOTE tab: under the prerequisite (the camera's
+Camera Control API, set up in step 1) it lists the two steps on the Tab5, ticks the ones done and marks the next in
+orange.
 
 1. **Choose network** (2), then the camera's network, marked CAMERA (3).
 2. Type the network's password from step 3, then SAVE (4).
@@ -125,7 +140,7 @@ The Wi-Fi symbol turns blue and the live view starts. The Tab5 remembers the net
 |---|---|
 | Camera Wi-Fi not found | The camera waits on its connection screen (step 3), on 2.4 GHz: the Tab5 has no 5 GHz |
 | Camera Wi-Fi: wrong password? | Pick the network again and retype its password |
-| No camera API on port … | HTTPS and the port in menuconfig as on the camera |
+| No camera API on port … | The install button (or HTTPS and the port in menuconfig) as set on the camera |
 | Camera API needs a login: Settings, REMOTE | **Camera login** with the camera's user name and password |
 | Camera API login refused | **Camera login**: as in the camera's **Edit account** |
 | Camera refuses the Tab5 (403) | The camera blocks its API for about 100 s after login trouble, then the Tab5 tries again: check **Camera login** |
@@ -144,7 +159,7 @@ The Wi-Fi symbol turns blue and the live view starts. The Tab5 remembers the net
 | Wi-Fi symbol (blue: connected) | REMOTE menu |
 | M5 Tab | Percent ↔ volts |
 | Magnifier | The camera's 1x ↔ 6x |
-| CLEAN FEED, GUIDE, GRID, SAFE AREA | Overlays on / off; hold for settings |
+| CLEAN FEED … PEAKING | Overlays and picture tools on / off; hold GUIDE, GRID or SAFE AREA for its settings |
 | VIEW | LITE ↔ PRO |
 | PRESET, Clip List, FOCUS | [Presets](#presets), [Clips](#clips), [Focus](#focus-and-zoom) |
 
@@ -165,7 +180,8 @@ fingers for the Tab5's 2x digital zoom, pinch to zoom out.
 
 ### Not available over Wi-Fi
 
-Timecode, slate, Canon Log, zebra, false colour, focus peaking, audio levels and the histogram.
+Timecode, slate, Canon Log, zebra, audio levels and the histogram. The camera's own false colour and focus
+peaking aren't sent either: the FALSE COLOR and PEAKING buttons are the Tab5's own, drawn over the picture.
 
 ## Configuration
 

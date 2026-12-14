@@ -7,6 +7,7 @@
 
 #include <math.h>
 #include <string.h>
+#include "esp_heap_caps.h"
 #include "gfx.h"
 #include "overlay.h"
 
@@ -18,17 +19,34 @@ void gfx_set_clear_hook(void (*hook)(void))
     s_clear_hook = hook;
 }
 
+/* The region drawing is limited to (gfx_region), within which gfx_clip() clips */
+static int s_rx0, s_ry0, s_rx1 = OV_W, s_ry1 = OV_H;
+
 void gfx_clip(int x, int y, int w, int h)
 {
-    s_cx0 = x < 0 ? 0 : x;
-    s_cy0 = y < 0 ? 0 : y;
-    s_cx1 = x + w > OV_W ? OV_W : x + w;
-    s_cy1 = y + h > OV_H ? OV_H : y + h;
+    s_cx0 = x < s_rx0 ? s_rx0 : x;
+    s_cy0 = y < s_ry0 ? s_ry0 : y;
+    s_cx1 = x + w > s_rx1 ? s_rx1 : x + w;
+    s_cy1 = y + h > s_ry1 ? s_ry1 : y + h;
 }
 
 void gfx_clip_reset(void)
 {
-    gfx_clip(0, 0, OV_W, OV_H);
+    gfx_clip(s_rx0, s_ry0, s_rx1 - s_rx0, s_ry1 - s_ry0);
+}
+
+void gfx_region(int x, int y, int w, int h)
+{
+    s_rx0 = x < 0 ? 0 : x;
+    s_ry0 = y < 0 ? 0 : y;
+    s_rx1 = x + w > OV_W ? OV_W : x + w;
+    s_ry1 = y + h > OV_H ? OV_H : y + h;
+    gfx_clip_reset();
+}
+
+void gfx_region_reset(void)
+{
+    gfx_region(0, 0, OV_W, OV_H);
 }
 
 /* Clips a rectangle to the clip area; false if nothing is left */
@@ -46,6 +64,77 @@ static bool clip_rect(int *x, int *y, int *w, int *h)
     *w = x1 - x0;
     *h = y1 - y0;
     return true;
+}
+
+/* ---- Fingerprints of what is drawn, per tile (gfx_hash_start) ---- */
+
+_Static_assert(GFX_TILE_COLS * GFX_TILE_W == OV_W && GFX_TILE_ROWS * GFX_TILE_H == OV_H, "tiles cover the canvas");
+
+static bool s_draw = true;              /* pixels are drawn; false: only fingerprints taken */
+static bool s_hash;                     /* fingerprints are taken */
+static uint64_t s_cmd;                  /* the primitive being drawn: its kind and parameters */
+static uint64_t s_tiles[GFX_TILES];
+
+static inline uint64_t mix64(uint64_t h, uint64_t v)
+{
+    uint64_t z = h ^ v;
+    z += 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+/* The primitive about to be drawn, as n words: its kind first, then every parameter that changes its pixels */
+static void cmd(const uint32_t *w, int n)
+{
+    if (s_hash) {
+        uint64_t h = 0;
+        for (int i = 0; i < n; i++) {
+            h = mix64(h, w[i]);
+        }
+        s_cmd = h;
+    }
+}
+
+static inline uint32_t fbits(float v)
+{
+    uint32_t u;
+    memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+/* Clips the box of the primitive being drawn and adds the primitive to the fingerprints of the tiles it reaches;
+   false if it is clipped away. Pixels are only drawn if s_draw too */
+static bool begin(int *x, int *y, int *w, int *h)
+{
+    if (!clip_rect(x, y, w, h)) {
+        return false;
+    }
+    if (s_hash) {
+        const uint64_t c = mix64(mix64(s_cmd, ((uint64_t)(uint32_t)*x << 32) | (uint32_t)*y),
+                                 ((uint64_t)(uint32_t)*w << 32) | (uint32_t)*h);
+        for (int ty = *y / GFX_TILE_H; ty <= (*y + *h - 1) / GFX_TILE_H; ty++) {
+            for (int tx = *x / GFX_TILE_W; tx <= (*x + *w - 1) / GFX_TILE_W; tx++) {
+                uint64_t *t = &s_tiles[ty * GFX_TILE_COLS + tx];
+                *t = mix64(*t, c);
+            }
+        }
+    }
+    return true;
+}
+
+void gfx_hash_start(bool draw)
+{
+    memset(s_tiles, 0, sizeof(s_tiles));
+    s_hash = true;
+    s_draw = draw;
+}
+
+void gfx_hash_stop(uint64_t *tiles)
+{
+    memcpy(tiles, s_tiles, sizeof(s_tiles));
+    s_hash = false;
+    s_draw = true;
 }
 
 /* Colour premultiplied by a weight 0..32, as RGB565 */
@@ -72,16 +161,19 @@ static inline void blend(ov_px_t *p, uint32_t rgb, uint32_t a8)
 
 void gfx_clear(int x, int y, int w, int h)
 {
-    if (!clip_rect(&x, &y, &w, &h)) {
+    cmd((const uint32_t[]){1}, 1);
+    if (!begin(&x, &y, &w, &h)) {
         return;
     }
-    for (int r = y; r < y + h; r++) {
-        ov_px_t *p = overlay_row(r) + x;
-        for (int i = 0; i < w; i++) {
-            p[i] = OV_CLEAR;
+    if (s_draw) {
+        for (int r = y; r < y + h; r++) {
+            ov_px_t *p = overlay_row(r) + x;
+            for (int i = 0; i < w; i++) {
+                p[i] = OV_CLEAR;
+            }
         }
+        overlay_mark_dirty(x, y, w, h);
     }
-    overlay_mark_dirty(x, y, w, h);
     if (s_clear_hook) {
         /* Clipped to the area cleared, then the clip as it was */
         void (*hook)(void) = s_clear_hook;
@@ -99,7 +191,8 @@ void gfx_clear(int x, int y, int w, int h)
 
 void gfx_set(int x, int y, int w, int h, uint32_t rgb, uint8_t a)
 {
-    if (!clip_rect(&x, &y, &w, &h)) {
+    cmd((const uint32_t[]){2, rgb, a}, 3);
+    if (!begin(&x, &y, &w, &h) || !s_draw) {
         return;
     }
     const uint32_t wa = (a * 32u + 127) / 255;
@@ -119,7 +212,8 @@ void gfx_fill(int x, int y, int w, int h, uint32_t rgb, uint8_t a)
         gfx_set(x, y, w, h, rgb, a);
         return;
     }
-    if (!clip_rect(&x, &y, &w, &h)) {
+    cmd((const uint32_t[]){3, rgb, a}, 3);
+    if (!begin(&x, &y, &w, &h) || !s_draw) {
         return;
     }
     for (int r = y; r < y + h; r++) {
@@ -151,7 +245,7 @@ static inline float rbox_sdf(float px, float py, float cx, float cy, float hw, f
 #define SHAPE_LOOP(bx, by, bw, bh, COV)                                         \
     do {                                                                        \
         int x_ = (bx), y_ = (by), w_ = (bw), h_ = (bh);                         \
-        if (!clip_rect(&x_, &y_, &w_, &h_)) {                                   \
+        if (!begin(&x_, &y_, &w_, &h_) || !s_draw) {                            \
             return;                                                             \
         }                                                                       \
         for (int yy = y_; yy < y_ + h_; yy++) {                                 \
@@ -175,6 +269,117 @@ static float rrect_radius(int r, float hw, float hh)
     return r < m ? r : m;
 }
 
+/*
+ * A rounded rectangle, filled or its outline (the filled one less the inner box hwi, hhi, ri), drawn faster than
+ * pixel by pixel with the same result. Its coverage from rbox_sdf(): with qx = |px - cx| - (hw - r), where
+ * qx <= min(0, r - 0.5) the coverage no longer depends on px, only on py (if qy >= 0 the distance is qy - r; if
+ * qy < 0 it is max(qx, qy) - r, and wherever qx wins that is <= -0.5, coverage 1, as qy's then is too). Such
+ * columns (the edges straight up and down there) get one coverage per row. Likewise rows with qy <= min(0, r - 0.5)
+ * get one coverage per column.
+ */
+typedef struct {
+    float cx, cy, hw, hh, rr;
+    bool stroke;
+    float hwi, hhi, ri;
+} rshape_t;
+
+static inline float rshape_cov(const rshape_t *s, float px, float py)
+{
+    const float c = clamp01(0.5f - rbox_sdf(px, py, s->cx, s->cy, s->hw, s->hh, s->rr));
+    return s->stroke ? c - clamp01(0.5f - rbox_sdf(px, py, s->cx, s->cy, s->hwi, s->hhi, s->ri)) : c;
+}
+
+/* At px the coverage depends on the row only (with rbox_sdf's own arithmetic for qx) */
+static inline bool rshape_flat_x(const rshape_t *s, float px)
+{
+    return fabsf(px - s->cx) - (s->hw - s->rr) <= fminf(0.0f, s->rr - 0.5f) &&
+           (!s->stroke || fabsf(px - s->cx) - (s->hwi - s->ri) <= fminf(0.0f, s->ri - 0.5f));
+}
+
+/* At py the coverage depends on the column only */
+static inline bool rshape_flat_y(const rshape_t *s, float py)
+{
+    return fabsf(py - s->cy) - (s->hh - s->rr) <= fminf(0.0f, s->rr - 0.5f) &&
+           (!s->stroke || fabsf(py - s->cy) - (s->hhi - s->ri) <= fminf(0.0f, s->ri - 0.5f));
+}
+
+#define RSHAPE_PX(row, xx, py)                                                  \
+    do {                                                                        \
+        const float c_ = rshape_cov(s, (xx) + 0.5f, (py));                      \
+        if (c_ > 0.004f) {                                                      \
+            blend(&(row)[xx], rgb, (uint32_t)(a * c_ + 0.5f));                  \
+        }                                                                       \
+    } while (0)
+
+/* The shape within the box bx, by, bw, bh, row by row: the columns where it depends on the row only at once */
+static void rshape_rows(const rshape_t *s, int bx, int by, int bw, int bh, uint32_t rgb, uint8_t a)
+{
+    if (!begin(&bx, &by, &bw, &bh) || !s_draw) {
+        return;
+    }
+    /* Those columns are one stretch around cx */
+    int s0 = bx, s1 = bx + bw;
+    while (s0 < s1 && !rshape_flat_x(s, s0 + 0.5f)) {
+        s0++;
+    }
+    while (s1 > s0 && !rshape_flat_x(s, s1 - 0.5f)) {
+        s1--;
+    }
+    for (int yy = by; yy < by + bh; yy++) {
+        ov_px_t *row = overlay_row(yy);
+        const float py = yy + 0.5f;
+        for (int xx = bx; xx < s0; xx++) {
+            RSHAPE_PX(row, xx, py);
+        }
+        if (s0 < s1) {
+            const float c = rshape_cov(s, s0 + 0.5f, py);
+            if (c > 0.004f) {
+                const uint32_t a8 = (uint32_t)(a * c + 0.5f);
+                for (int xx = s0; xx < s1; xx++) {
+                    blend(&row[xx], rgb, a8);
+                }
+            }
+        }
+        for (int xx = s1; xx < bx + bw; xx++) {
+            RSHAPE_PX(row, xx, py);
+        }
+    }
+    overlay_mark_dirty(bx, by, bw, bh);
+}
+
+/* The shape within a narrow box (up to 32 columns), column by column where it depends on the column only */
+static void rshape_cols(const rshape_t *s, int bx, int by, int bw, int bh, uint32_t rgb, uint8_t a)
+{
+    if (!begin(&bx, &by, &bw, &bh) || !s_draw) {
+        return;
+    }
+    uint8_t a8[32];
+    bool known = false;
+    for (int yy = by; yy < by + bh; yy++) {
+        ov_px_t *row = overlay_row(yy);
+        const float py = yy + 0.5f;
+        if (bw > 32 || !rshape_flat_y(s, py)) {
+            for (int xx = bx; xx < bx + bw; xx++) {
+                RSHAPE_PX(row, xx, py);
+            }
+            continue;
+        }
+        if (!known) {
+            for (int i = 0; i < bw; i++) {
+                const float c = rshape_cov(s, bx + i + 0.5f, py);
+                a8[i] = c > 0.004f ? (uint8_t)(uint32_t)(a * c + 0.5f) : 0;
+            }
+            known = true;
+        }
+        for (int i = 0; i < bw; i++) {
+            if (a8[i]) {
+                blend(&row[bx + i], rgb, a8[i]);
+            }
+        }
+    }
+    overlay_mark_dirty(bx, by, bw, bh);
+}
+
 void gfx_rrect(int x, int y, int w, int h, int r, uint32_t rgb, uint8_t a)
 {
     if (w <= 0 || h <= 0) {
@@ -184,9 +389,10 @@ void gfx_rrect(int x, int y, int w, int h, int r, uint32_t rgb, uint8_t a)
         gfx_fill(x, y, w, h, rgb, a);
         return;
     }
-    const float hw = w / 2.0f, hh = h / 2.0f, rr = rrect_radius(r, hw, hh);
-    const float cx = x + hw, cy = y + hh;
-    SHAPE_LOOP(x, y, w, h, clamp01(0.5f - rbox_sdf(px, py, cx, cy, hw, hh, rr)));
+    cmd((const uint32_t[]){4, (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h, (uint32_t)r, rgb, a}, 8);
+    const float hw = w / 2.0f, hh = h / 2.0f;
+    const rshape_t sh = {x + hw, y + hh, hw, hh, rrect_radius(r, hw, hh), false, 0, 0, 0};
+    rshape_rows(&sh, x, y, w, h, rgb, a);
 }
 
 void gfx_rrect_stroke(int x, int y, int w, int h, int r, float t, uint32_t rgb, uint8_t a)
@@ -194,16 +400,25 @@ void gfx_rrect_stroke(int x, int y, int w, int h, int r, float t, uint32_t rgb, 
     if (w <= 0 || h <= 0) {
         return;
     }
+    cmd((const uint32_t[]){5, (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h, (uint32_t)r, fbits(t), rgb, a}, 9);
     const float hw = w / 2.0f, hh = h / 2.0f, rr = rrect_radius(r, hw, hh);
-    const float ri = rr - t > 0 ? rr - t : 0;
-    const float cx = x + hw, cy = y + hh;
-    SHAPE_LOOP(x, y, w, h,
-               clamp01(0.5f - rbox_sdf(px, py, cx, cy, hw, hh, rr)) -
-               clamp01(0.5f - rbox_sdf(px, py, cx, cy, hw - t, hh - t, ri)));
+    const rshape_t sh = {x + hw, y + hh, hw, hh, rr, true, hw - t, hh - t, rr - t > 0 ? rr - t : 0};
+    /* Only the strips along the edges: inside them the outline covers nothing (a big frame such as the safe area
+       is otherwise a distance computed for every pixel of the screen). e: past the corners' curve and the line */
+    const int e = (int)ceilf(rr > t + 0.5f ? rr : t + 0.5f) + 1;
+    if (2 * e >= w || 2 * e >= h) {
+        rshape_rows(&sh, x, y, w, h, rgb, a);
+        return;
+    }
+    rshape_rows(&sh, x, y, w, e, rgb, a);
+    rshape_rows(&sh, x, y + h - e, w, e, rgb, a);
+    rshape_cols(&sh, x, y + e, e, h - 2 * e, rgb, a);
+    rshape_cols(&sh, x + w - e, y + e, e, h - 2 * e, rgb, a);
 }
 
 void gfx_circle(float cx, float cy, float r, uint32_t rgb, uint8_t a)
 {
+    cmd((const uint32_t[]){6, fbits(cx), fbits(cy), fbits(r), rgb, a}, 6);
     const int x0 = (int)floorf(cx - r - 1), y0 = (int)floorf(cy - r - 1);
     const int n = (int)ceilf(2 * r + 2);
     SHAPE_LOOP(x0, y0, n, n, clamp01(0.5f - (sqrtf((px - cx) * (px - cx) + (py - cy) * (py - cy)) - r)));
@@ -211,6 +426,7 @@ void gfx_circle(float cx, float cy, float r, uint32_t rgb, uint8_t a)
 
 void gfx_ring(float cx, float cy, float r, float t, uint32_t rgb, uint8_t a)
 {
+    cmd((const uint32_t[]){7, fbits(cx), fbits(cy), fbits(r), fbits(t), rgb, a}, 7);
     const int x0 = (int)floorf(cx - r - 1), y0 = (int)floorf(cy - r - 1);
     const int n = (int)ceilf(2 * r + 2);
     const float mid = r - t / 2;
@@ -230,6 +446,7 @@ static inline float seg_dist(float px, float py, float ax, float ay, float bx, f
 
 void gfx_line(float x0, float y0, float x1, float y1, float t, uint32_t rgb, uint8_t a)
 {
+    cmd((const uint32_t[]){8, fbits(x0), fbits(y0), fbits(x1), fbits(y1), fbits(t), rgb, a}, 8);
     const float m = t / 2 + 1;
     const int bx = (int)floorf(fminf(x0, x1) - m), by = (int)floorf(fminf(y0, y1) - m);
     const int bw = (int)ceilf(fabsf(x1 - x0) + 2 * m) + 1, bh = (int)ceilf(fabsf(y1 - y0) + 2 * m) + 1;
@@ -280,6 +497,14 @@ void gfx_poly(const float *xs, const float *ys, int n, uint32_t rgb, uint8_t a)
     if (m < 3) {
         return;
     }
+    if (s_hash) {
+        uint32_t w[3 + 2 * GFX_POLY_MAX] = {9, rgb, a};
+        for (int i = 0; i < n; i++) {
+            w[3 + 2 * i] = fbits(xs[i]);
+            w[4 + 2 * i] = fbits(ys[i]);
+        }
+        cmd(w, 3 + 2 * n);
+    }
     const int bx = (int)floorf(x0) - 1, by = (int)floorf(y0) - 1;
     const int bw = (int)ceilf(x1) - bx + 2, bh = (int)ceilf(y1) - by + 2;
     SHAPE_LOOP(bx, by, bw, bh, clamp01(0.5f - poly_dist(px, py, ea, eb, ec, m)));
@@ -322,10 +547,23 @@ static const gfx_glyph_t *find_glyph(const gfx_font_t *f, uint32_t cp)
 }
 
 /* Paints a glyph with its bitmap's top left at (x, y); alpha maps the 4-bit coverage to opacity */
+/* A text primitive's words: kind, font, glyph, position and the opacity per coverage level */
+static void cmd_glyph(uint32_t kind, const gfx_font_t *f, const gfx_glyph_t *g, int x, int y, uint32_t rgb,
+                      const uint8_t *alpha)
+{
+    if (s_hash) {
+        uint32_t w[11] = {kind, (uint32_t)(uintptr_t)f, (uint32_t)((uint64_t)(uintptr_t)f >> 32),
+                          (uint32_t)(g - f->glyphs), (uint32_t)x, (uint32_t)y, rgb};
+        memcpy(&w[7], alpha, 16);
+        cmd(w, 11);
+    }
+}
+
 static void draw_glyph(const gfx_font_t *f, const gfx_glyph_t *g, int x, int y, uint32_t rgb, const uint8_t *alpha)
 {
+    cmd_glyph(10, f, g, x, y, rgb, alpha);
     int cx = x, cy = y, cw = g->w, ch = g->h;
-    if (!clip_rect(&cx, &cy, &cw, &ch)) {
+    if (!begin(&cx, &cy, &cw, &ch) || !s_draw) {
         return;
     }
     const int pitch = (g->w + 1) / 2;
@@ -352,11 +590,87 @@ static inline uint32_t glyph_cov(const uint8_t *bits, int pitch, int w, int h, i
     return (bits[r * pitch + (c >> 1)] >> ((c & 1) * 4)) & 15;
 }
 
-/* One pixel of black around a glyph: its coverage spread to the neighbours, diagonals at 2/3 */
+/* A glyph's outline coverage at r, c (glyph pixels, -1 .. h and -1 .. w): its coverage spread to the neighbours,
+   diagonals at 2/3 */
+static uint32_t outline_cov(const uint8_t *bits, int pitch, int w, int h, int r, int c)
+{
+    uint32_t m = 0;
+    for (int dr = -1; dr <= 1; dr++) {
+        for (int dc = -1; dc <= 1; dc++) {
+            uint32_t v = glyph_cov(bits, pitch, w, h, r + dr, c + dc);
+            if (dr && dc) {
+                v = v * 2 / 3;
+            }
+            m = v > m ? v : m;
+        }
+    }
+    return m;
+}
+
+/* The outlines worked out so far, a byte per pixel ((w + 2) x (h + 2)), per font: the text of the main screen is
+   mostly outlined, and working each out again took ten times as long as drawing the text */
+#define OUTLINE_FONTS   24
+static struct {
+    const gfx_font_t *font;
+    uint8_t **masks;                /* per glyph (index in the font), NULL until used */
+} s_outlines[OUTLINE_FONTS];
+
+/* Glyph g's outline coverage, NULL without memory for it */
+static const uint8_t *outline_mask(const gfx_font_t *f, const gfx_glyph_t *g)
+{
+    int i = 0;
+    while (i < OUTLINE_FONTS && s_outlines[i].font && s_outlines[i].font != f) {
+        i++;
+    }
+    if (i == OUTLINE_FONTS) {
+        return NULL;
+    }
+    if (!s_outlines[i].font) {
+        s_outlines[i].masks = heap_caps_calloc(f->count, sizeof(uint8_t *), MALLOC_CAP_SPIRAM);
+        if (!s_outlines[i].masks) {
+            return NULL;
+        }
+        s_outlines[i].font = f;
+    }
+    uint8_t **slot = &s_outlines[i].masks[g - f->glyphs];
+    if (!*slot) {
+        const int mw = g->w + 2, mh = g->h + 2, pitch = (g->w + 1) / 2;
+        uint8_t *m = heap_caps_malloc((size_t)mw * mh, MALLOC_CAP_SPIRAM);
+        if (!m) {
+            return NULL;
+        }
+        const uint8_t *bits = f->bits + g->off;
+        for (int r = -1; r <= g->h; r++) {
+            for (int c = -1; c <= g->w; c++) {
+                m[(r + 1) * mw + c + 1] = (uint8_t)outline_cov(bits, pitch, g->w, g->h, r, c);
+            }
+        }
+        *slot = m;
+    }
+    return *slot;
+}
+
+/* One pixel of black around a glyph */
 static void draw_outline(const gfx_font_t *f, const gfx_glyph_t *g, int x, int y, const uint8_t *alpha)
 {
+    cmd_glyph(11, f, g, x, y, 0, alpha);
     int cx = x - 1, cy = y - 1, cw = g->w + 2, ch = g->h + 2;
-    if (!clip_rect(&cx, &cy, &cw, &ch)) {
+    if (!begin(&cx, &cy, &cw, &ch) || !s_draw) {
+        return;
+    }
+    const uint8_t *mask = outline_mask(f, g);
+    if (mask) {
+        const int mw = g->w + 2;
+        for (int r = cy - y; r < cy - y + ch; r++) {
+            ov_px_t *row = overlay_row(y + r);
+            const uint8_t *src = mask + (r + 1) * mw + 1;
+            for (int c = cx - x; c < cx - x + cw; c++) {
+                if (src[c]) {
+                    blend(&row[x + c], 0, alpha[src[c]]);
+                }
+            }
+        }
+        overlay_mark_dirty(cx, cy, cw, ch);
         return;
     }
     const int pitch = (g->w + 1) / 2;
@@ -364,16 +678,7 @@ static void draw_outline(const gfx_font_t *f, const gfx_glyph_t *g, int x, int y
     for (int r = cy - y; r < cy - y + ch; r++) {
         ov_px_t *row = overlay_row(y + r);
         for (int c = cx - x; c < cx - x + cw; c++) {
-            uint32_t m = 0;
-            for (int dr = -1; dr <= 1; dr++) {
-                for (int dc = -1; dc <= 1; dc++) {
-                    uint32_t v = glyph_cov(bits, pitch, g->w, g->h, r + dr, c + dc);
-                    if (dr && dc) {
-                        v = v * 2 / 3;
-                    }
-                    m = v > m ? v : m;
-                }
-            }
+            const uint32_t m = outline_cov(bits, pitch, g->w, g->h, r, c);
             if (m) {
                 blend(&row[x + c], 0, alpha[m]);
             }

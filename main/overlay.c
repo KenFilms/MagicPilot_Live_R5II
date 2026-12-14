@@ -19,8 +19,11 @@
 
 static const char *TAG = "overlay";
 
-#define OV_ZONE_W       256                     /* re-encoding granularity */
-#define OV_ZONES        (OV_W / OV_ZONE_W)
+#define OV_ZONE_W       64                      /* re-encoding granularity: a thin line re-encodes little of a row */
+#define OV_ZONES        (OV_W / OV_ZONE_W)      /* at most 32: a bit each in s_dirty */
+_Static_assert(OV_ZONES <= 32 && OV_W % OV_ZONE_W == 0, "zones of a row: bits of a uint32_t");
+/* overlay_composite_fb_part() works in 64-pixel strips, each inside one zone */
+_Static_assert(OV_ZONE_W % 64 == 0, "a compositing strip lies inside one zone");
 #define OV_LIT          0x80000000u             /* run value: offset of its pixels among the row's literal pixels */
 #define OV_MIN_UNIFORM  4                       /* shorter stretches of equal pixels stay literal, unless isolated */
 
@@ -45,7 +48,7 @@ static ov_px_t *s_canvas;                       /* PSRAM: the canvas the UI draw
 static ov_row_t *s_rows;                        /* PSRAM: both blocks of every row */
 static const ov_block_t *s_active[OV_H];        /* internal RAM: the block the compositor reads, NULL = empty */
 static const ov_block_t **s_next;              /* PSRAM: the same after the commit in progress */
-static uint8_t s_dirty[OV_H];                   /* zones of each row to re-encode */
+static uint32_t s_dirty[OV_H];                  /* zones of each row to re-encode */
 static uint16_t *s_changed;                     /* PSRAM: rows rebuilt by the commit in progress */
 static ov_run_t *s_tmp_runs;                    /* one row being assembled */
 static ov_px_t *s_tmp_lit;
@@ -113,7 +116,7 @@ void overlay_mark_dirty(int x, int y, int w, int h)
     }
     /* Bits z0..z1: the zones the area overlaps */
     const int z0 = x / OV_ZONE_W, z1 = (x + w - 1) / OV_ZONE_W;
-    const uint8_t mask = (uint8_t)(((1u << (z1 + 1)) - 1) & ~((1u << z0) - 1));
+    const uint32_t mask = (uint32_t)((((uint64_t)1 << (z1 + 1)) - 1) & ~(((uint64_t)1 << z0) - 1));
     for (int r = y; r < y + h; r++) {
         s_dirty[r] |= mask;
     }
@@ -170,7 +173,7 @@ static void encode_zone(const ov_px_t *row, int z, int *n, int *nlit)
 }
 
 /* Builds row y in its spare block: dirty zones from the canvas, the others copied from the active block */
-static void build_row(int y, uint8_t dirty)
+static void build_row(int y, uint32_t dirty)
 {
     ov_row_t *r = &s_rows[y];
     /* What the row shows now (NULL: nothing, even if an old block is still allocated) */

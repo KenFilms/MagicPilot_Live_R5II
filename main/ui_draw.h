@@ -92,9 +92,10 @@ typedef enum {
     TOOL_COUNT,
 } ui_tool_t;
 
-/* Monitoring tools the Tab5 draws into the picture (ui_settings_t's video_tools) */
+/* Monitoring tools the Tab5 draws into the picture (ui_settings_t's video_tools); zebra has no button for now */
 #define UI_VT_ZEBRA         (1u << 0)
 #define UI_VT_FALSE_COLOR   (1u << 1)
+#define UI_VT_PEAKING       (1u << 2)
 
 /* The overlays as CLEAN FEED keeps them (ui_settings_t's clean_restore): the same bits whatever buttons the row
    has, as the buttons were numbered with settings version 8 */
@@ -103,6 +104,7 @@ typedef enum {
 #define UI_OV_GRID          (1u << 3)
 #define UI_OV_SAFE          (1u << 4)
 #define UI_OV_FALSE_COLOR   (1u << 5)
+#define UI_OV_PEAKING       (1u << 6)
 
 /* Settings of the Tab5 itself, kept in NVS. The guides, grid, safe area and the video tools are the Tab5's own,
    drawn over the picture (HDMI or Wi-Fi) */
@@ -151,6 +153,10 @@ typedef struct {
     char kb_text[UI_KB_TEXT_MAX + 1];
     uint8_t kb_len;
     uint8_t kb_shift;           /* 0 lower case, 1 next letter upper case, 2 caps lock */
+    int8_t kb_down;             /* the key under the finger (its code, as kb_text takes it or UI_KB_*), 0: none */
+    uint8_t down;               /* the button under the finger (a ui_hit_kind_t), drawn pressed: a page's, or the
+                                   playback panel's; HIT_NONE: none */
+    int16_t down_index;         /* ... and its index, as ui_hit_test gives it */
     bool zoomed;                /* the picture is zoomed in 2x (pinch) */
     bool blink_off;             /* a low camera battery's badge blinks: now in its off half */
     bool live;                  /* live view as shown: on in the settings and the HDMI adapter delivers a picture;
@@ -283,6 +289,23 @@ void ui_draw_focus(const ui_model_t *m);
 void ui_draw_format(const ui_model_t *m);
 /* The recording's running time (REC 00:01:23) under the status bar, where messages go */
 void ui_draw_rec_time(const ui_model_t *m);
+/* The whole screen, but only where it changed since ui_draw_all() or ui_draw_changed() drew it (from the
+   fingerprints of what is drawn in each tile); all of it after other parts were drawn on their own */
+void ui_draw_changed(const ui_model_t *m);
+/* The whole screen as ui_draw_all() draws it, but only within the rectangle x, y, w, h */
+void ui_draw_region(const ui_model_t *m, int x, int y, int w, int h);
+/* The main screen's control of this kind (ui_hit_kind_t) and index, drawn again where it is: as it shows pressed
+   (ui_model_t down) or lets go. Only the playback panel's LIVE, previous, next and LIST so far; others: nothing */
+void ui_draw_control(const ui_model_t *m, int kind, int index);
+/* The main screen where its guides (frame guide, grid, safe area) changed from those of settings before to m's */
+void ui_draw_guides_changed(const ui_model_t *m, const ui_settings_t *before);
+/* The scrolled list of the Wi-Fi or the clips page, with its scroll bar */
+void ui_draw_list(const ui_model_t *m);
+/* Parts of the keyboard page, which typing changes: its text field, the keys whose labels follow SHIFT (the
+   letters and SHIFT itself), one key (its code) */
+void ui_draw_kb_field(const ui_model_t *m);
+void ui_draw_kb_letters(const ui_model_t *m);
+void ui_draw_kb_key(const ui_model_t *m, int code);
 
 /* Name of a preset as shown: its own, or "Preset <n>" */
 void ui_preset_name(const ui_model_t *m, int i, char *out, size_t size);
@@ -387,15 +410,11 @@ int ui_quality_pick(const cam_rec_t *r, ui_quality_part_t part, int32_t value);
 /* On/off buttons under the status bar (advanced view): clean feed, and the Tab5's overlays it switches off */
 typedef enum {
     MON_CLEAN_FEED,
-#if VTOOLS_ENABLED
-    MON_ZEBRA,
-#endif
     MON_GUIDE,
     MON_GRID,
     MON_SAFE_AREA,
-#if VTOOLS_ENABLED
     MON_FALSE_COLOR,
-#endif
+    MON_PEAKING,
     MON_COUNT,
 } ui_mon_toggle_t;
 
